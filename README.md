@@ -186,6 +186,29 @@ containing the Immich server URL and that account's API key.
 
 Keep the ZIPs and Google Photos until independent backup and restore testing are complete.
 
+## Test Immich credentials
+
+Create a private config from [account.example.ini](account.example.ini):
+
+```bash
+mkdir -p ~/.config/immich-ctl
+chmod 700 ~/.config/immich-ctl
+install -m 600 account.example.ini ~/.config/immich-ctl/ACCOUNT.ini
+```
+
+Replace `ACCOUNT` with a name for the account. Edit the file with your HTTPS
+Immich URL and API key, then run:
+
+```bash
+./immich-ping --config ~/.config/immich-ctl/ACCOUNT.ini
+```
+
+Use a separate INI file per user. `--config` is required. The key needs `user.read`.
+Ping makes one read-only request and prints the account name, email and user ID,
+without printing the key. It does not verify upload permissions.
+
+All commands and subcommands support `--help`.
+
 ## Describe a Takeout export
 
 Report photos and videos by capture year and album, plus metadata-to-file coverage.
@@ -274,66 +297,6 @@ inclusive: `2022`, `2022-07`, `2022-07-15`, `2020,2022`, or
 - Credentials use a private temporary config. Ambient immich-go config and
   `IMMICH_GO_*` settings are ignored.
 
-## Audit Takeout files and upload risks
-
-```bash
-./immich-takeout audit ~/Downloads/takeout-EXPORT-*.zip
-```
-
-Pass all ZIP parts from one export. The read-only report counts numbered media
-and `-edited` variants by capture year, separating direct sidecar matches,
-candidate original sidecars, ambiguous associations and missing metadata.
-Add `--details` for filenames and proposed sidecars, or `--json` for the full report.
-Files with unresolved, missing or conflicting dates appear under `Unknown`.
-Duplicate album titles across source directories are listed separately for the
-whole export. Choose distinct titles for separate albums, or explicitly accept a merge.
-
-Potentially affected edits are filename-based candidates for the numbered-edit
-matching issue, not confirmed extraction failures. Literal parentheses are
-preserved; numbering does not prove duplication. Other edit suffixes are not
-recognised. Album-folder copies count separately; repeated ZIP entries count once.
-The audit reads filenames and JSON only, without extraction or server access.
-
-Add `--config` for a read-only comparison with your Immich library:
-
-```bash
-./immich-takeout audit --config /path/to/account.ini --date-range 2022 \
-  --extracted /path/to/extracted-2022 ~/Downloads/takeout-EXPORT-*.zip
-```
-
-- Warns when existing checksums have metadata that immich-go will leave unchanged.
-- Warns about different-checksum filename/time matches: larger incoming files can
-  replace and permanently delete existing assets; equal/smaller files can be skipped
-  and their albums attached to the existing asset.
-- Checks possible collisions within the input and reports uncertain comparisons.
-- Warns about ambiguous source titles used by the input and multiple destination
-  albums sharing a relevant title. One matching destination album is normal reuse.
-- Flags identical input bytes with differing album memberships. For prepared
-  folders, also flags identical files carrying any albums, even when memberships
-  agree: the pinned immich-go version can queue an empty asset ID for a skipped
-  local duplicate and fail an entire album request. `immich-upload-folder` blocks this case before
-  previews or uploads. Prepare one copy per checksum with all required memberships;
-  keep the other copies outside upload folders. No files are removed automatically.
-- Repeat `--extracted` for recovery/reviewed folders. Omit it to inspect archive
-  candidates, whose filenames can differ from the prepared uploads.
-
-Server comparisons fetch fresh metadata in paginated batches, with individual
-reads for matching assets missing from the metadata batch. Unchanged local media
-can reuse the shared checksum cache described below. `--date-range` filters archive
-candidates; supplied upload folders are always audited in full, with warnings for
-files outside the requested dates. Numbered-file counts remain export-wide. Findings are snapshot warnings,
-not an upload guarantee; successful reports return exit status zero even with
-warnings. No source/extraction files or server data are changed. Use `--details` or `--json` for findings.
-Server scope includes trash, matching immich-go's inventory; locked and
-external-library assets are excluded. Trashed checksum matches are flagged because
-they may prevent an active upload. Native sidecar omissions are reported as unverified
-when comparing existing metadata; the audit does not infer zero/false source values.
-
-Numbered-file and server-risk reports share one archive summary inspection per
-audit invocation. It is kept only in memory, checked against ZIP fingerprints
-before reuse, and rebuilt on the next command. Selected source sidecars and media
-are still read separately when needed for full metadata and checksum checks.
-
 ## Reconcile Takeout files with extracted folders
 
 ```bash
@@ -369,92 +332,6 @@ are still read separately when needed for full metadata and checksum checks.
   so large exports can take time. Exit `0` means the report was generated, even with findings;
   operational errors return `1`. These are local extraction checks; use the validator
   below to check Immich after upload.
-
-## Snapshot assets and album memberships
-
-```bash
-./immich-snapshot --config "$config" --output-dir /path/to/snapshots
-```
-
-Use an existing writable directory on a filesystem that supports hard links
-for atomic publication. The command checks this before contacting Immich
-and prints the path to a new UTC-timestamped JSON file. It needs
-`user.read`, `asset.read`, `album.read` and `stack.read`, and uses the
-cursor-based metadata search introduced in Immich 3.2. It downloads no media.
-
-**Assets.** The manifest records asset IDs and server-reported SHA-1 checksums
-as lowercase hex. It includes owned assets without albums and covers timeline,
-archived, hidden and trashed assets visible to the API key. Each asset records
-its Immich filename and capture timestamp as `original_filename` and
-`file_created_at`. The `live_photo_video_id` field links a still to its motion
-asset. The `is_favorite` field is null when Immich does not report it or when
-another user owns the asset, because Immich masks their favorite state.
-
-**Albums and stacks.** Each accessible album is recorded by ID with its member
-asset IDs, description and cover asset ID. This includes empty albums, shared
-albums and separate albums with the same name. The `users` entries preserve
-user IDs and roles, including the owner, when Immich provides them. The
-`stacks` list records the configured account’s stack IDs, member asset IDs and
-primary asset IDs.
-
-**Unavailable fields and checksums.** Unavailable fields are recorded as null.
-Shared album members whose checksums are withheld retain their asset IDs with
-`checksum: null`. The `checksum_kind` field distinguishes content hashes,
-external-library hashes, unverified hashes and unavailable hashes. Immich can
-derive external-library hashes from file paths.
-
-**Snapshot scope and timing.** Locked assets require elevated access outside
-this API-key workflow. Take snapshots while uploads and album edits are idle,
-since the command can only retry when it detects an inconsistency.
-
-**Phone-sync reconciliation.** After completing a bulk import, such as a
-Google Photos Takeout migration, take a baseline snapshot before enabling
-phone sync. Take a second snapshot after sync settles. Compare asset IDs,
-checksums and album memberships to identify new uploads, byte-identical
-duplicates and membership changes.
-
-**Backup and restore.** Store a fresh snapshot alongside each
-`immich-archiver` backup. The archive sidecars carry the source asset IDs. After
-re-uploading the archive, match checksums marked `content` to the destination
-asset IDs before rebuilding the albums from the manifest. Other checksum kinds
-need independent file verification. Check archive coverage before a
-restore, especially for shared and trashed assets. Restoring access requires
-mapping the recorded user IDs to destination accounts. Public sharing links
-are outside the snapshot's scope. Remap both ends of each Live Photo link,
-album covers and stack members to destination asset IDs. Those source IDs
-remain in the manifest even if the assets they reference fall outside the
-snapshot scope.
-
-## Create an album and add existing photos
-
-Use exact asset UUIDs, as positional arguments or a whitespace-separated text file:
-
-```bash
-./immich-album --name "Repair review" --config "$config" \
-  --ids-file /path/to/asset-ids.txt --dry-run
-./immich-album --name "Repair review" --config "$config" \
-  ASSET_UUID_1 ASSET_UUID_2
-./immich-album --album-id ALBUM_UUID --config "$config" \
-  --ids-file /path/to/more-ids.txt
-```
-
-A name creates an album or reuses a single owned album with that exact name.
-Duplicate names require `--album-id`. No IDs creates an empty album. Repeat
-`--ids-file` to combine files; repeated IDs are deduplicated. IDs must be UUID v4.
-All selected assets must be owned by the configured account and outside trash;
-preflight checks every ID before any writes. A dry run performs only reads.
-
-Requires `user.read`, `asset.read`, `album.read`, `album.create` (for new albums)
-and `albumAsset.create` (for additions). The server also checks access to share
-individual assets. Existing memberships are accepted on repeat runs. Photos remain
-in their original timeline/albums; the command never moves or deletes assets.
-
-Additions run in batches of 100. A partial failure stops further batches and returns
-nonzero, listing failed and unattempted IDs. Requests are not automatically retried.
-The album ID is printed before additions; after an interruption or uncertain network
-outcome, inspect the album and rerun with `--album-id`. An already-created album is
-left intact if adding assets fails. Concurrent album creation can still produce
-identical titles; avoid running two creators for the same name simultaneously.
 
 ## Fixes and recovery
 
@@ -779,6 +656,66 @@ explicitly accepted; record the paths and decision for later validation.
   The server validator reports those values as unverified rather than assuming
   they were preserved; compare with original Takeout metadata when needed.
 
+## Audit Takeout files and upload risks
+
+```bash
+./immich-takeout audit ~/Downloads/takeout-EXPORT-*.zip
+```
+
+Pass all ZIP parts from one export. The read-only report counts numbered media
+and `-edited` variants by capture year, separating direct sidecar matches,
+candidate original sidecars, ambiguous associations and missing metadata.
+Add `--details` for filenames and proposed sidecars, or `--json` for the full report.
+Files with unresolved, missing or conflicting dates appear under `Unknown`.
+Duplicate album titles across source directories are listed separately for the
+whole export. Choose distinct titles for separate albums, or explicitly accept a merge.
+
+Potentially affected edits are filename-based candidates for the numbered-edit
+matching issue, not confirmed extraction failures. Literal parentheses are
+preserved; numbering does not prove duplication. Other edit suffixes are not
+recognised. Album-folder copies count separately; repeated ZIP entries count once.
+The audit reads filenames and JSON only, without extraction or server access.
+
+Add `--config` for a read-only comparison with your Immich library:
+
+```bash
+./immich-takeout audit --config /path/to/account.ini --date-range 2022 \
+  --extracted /path/to/extracted-2022 ~/Downloads/takeout-EXPORT-*.zip
+```
+
+- Warns when existing checksums have metadata that immich-go will leave unchanged.
+- Warns about different-checksum filename/time matches: larger incoming files can
+  replace and permanently delete existing assets; equal/smaller files can be skipped
+  and their albums attached to the existing asset.
+- Checks possible collisions within the input and reports uncertain comparisons.
+- Warns about ambiguous source titles used by the input and multiple destination
+  albums sharing a relevant title. One matching destination album is normal reuse.
+- Flags identical input bytes with differing album memberships. For prepared
+  folders, also flags identical files carrying any albums, even when memberships
+  agree: the pinned immich-go version can queue an empty asset ID for a skipped
+  local duplicate and fail an entire album request. `immich-upload-folder` blocks this case before
+  previews or uploads. Prepare one copy per checksum with all required memberships;
+  keep the other copies outside upload folders. No files are removed automatically.
+- Repeat `--extracted` for recovery/reviewed folders. Omit it to inspect archive
+  candidates, whose filenames can differ from the prepared uploads.
+
+Server comparisons fetch fresh metadata in paginated batches, with individual
+reads for matching assets missing from the metadata batch. Unchanged local media
+can reuse the shared checksum cache described below. `--date-range` filters archive
+candidates; supplied upload folders are always audited in full, with warnings for
+files outside the requested dates. Numbered-file counts remain export-wide. Findings are snapshot warnings,
+not an upload guarantee; successful reports return exit status zero even with
+warnings. No source/extraction files or server data are changed. Use `--details` or `--json` for findings.
+Server scope includes trash, matching immich-go's inventory; locked and
+external-library assets are excluded. Trashed checksum matches are flagged because
+they may prevent an active upload. Native sidecar omissions are reported as unverified
+when comparing existing metadata; the audit does not infer zero/false source values.
+
+Numbered-file and server-risk reports share one archive summary inspection per
+audit invocation. It is kept only in memory, checked against ZIP fingerprints
+before reuse, and rebuilt on the next command. Selected source sidecars and media
+are still read separately when needed for full metadata and checksum checks.
+
 ## Upload an extracted folder
 
 Keep the extracted media and `.JSON` sidecars together. Preview the upload:
@@ -846,6 +783,92 @@ After uploading, check the extracted files against the same user's library:
   may need to finish before rerunning. This does not test playback, visual
   duplicates, original downloads or backup restoration. Keep the Takeout ZIPs.
 
+## Snapshot assets and album memberships
+
+```bash
+./immich-snapshot --config "$config" --output-dir /path/to/snapshots
+```
+
+Use an existing writable directory on a filesystem that supports hard links
+for atomic publication. The command checks this before contacting Immich
+and prints the path to a new UTC-timestamped JSON file. It needs
+`user.read`, `asset.read`, `album.read` and `stack.read`, and uses the
+cursor-based metadata search introduced in Immich 3.2. It downloads no media.
+
+**Assets.** The manifest records asset IDs and server-reported SHA-1 checksums
+as lowercase hex. It includes owned assets without albums and covers timeline,
+archived, hidden and trashed assets visible to the API key. Each asset records
+its Immich filename and capture timestamp as `original_filename` and
+`file_created_at`. The `live_photo_video_id` field links a still to its motion
+asset. The `is_favorite` field is null when Immich does not report it or when
+another user owns the asset, because Immich masks their favorite state.
+
+**Albums and stacks.** Each accessible album is recorded by ID with its member
+asset IDs, description and cover asset ID. This includes empty albums, shared
+albums and separate albums with the same name. The `users` entries preserve
+user IDs and roles, including the owner, when Immich provides them. The
+`stacks` list records the configured account’s stack IDs, member asset IDs and
+primary asset IDs.
+
+**Unavailable fields and checksums.** Unavailable fields are recorded as null.
+Shared album members whose checksums are withheld retain their asset IDs with
+`checksum: null`. The `checksum_kind` field distinguishes content hashes,
+external-library hashes, unverified hashes and unavailable hashes. Immich can
+derive external-library hashes from file paths.
+
+**Snapshot scope and timing.** Locked assets require elevated access outside
+this API-key workflow. Take snapshots while uploads and album edits are idle,
+since the command can only retry when it detects an inconsistency.
+
+**Phone-sync reconciliation.** After completing a bulk import, such as a
+Google Photos Takeout migration, take a baseline snapshot before enabling
+phone sync. Take a second snapshot after sync settles. Compare asset IDs,
+checksums and album memberships to identify new uploads, byte-identical
+duplicates and membership changes.
+
+**Backup and restore.** Store a fresh snapshot alongside each
+`immich-archiver` backup. The archive sidecars carry the source asset IDs. After
+re-uploading the archive, match checksums marked `content` to the destination
+asset IDs before rebuilding the albums from the manifest. Other checksum kinds
+need independent file verification. Check archive coverage before a
+restore, especially for shared and trashed assets. Restoring access requires
+mapping the recorded user IDs to destination accounts. Public sharing links
+are outside the snapshot's scope. Remap both ends of each Live Photo link,
+album covers and stack members to destination asset IDs. Those source IDs
+remain in the manifest even if the assets they reference fall outside the
+snapshot scope.
+
+## Create an album and add existing photos
+
+Use exact asset UUIDs, as positional arguments or a whitespace-separated text file:
+
+```bash
+./immich-album --name "Repair review" --config "$config" \
+  --ids-file /path/to/asset-ids.txt --dry-run
+./immich-album --name "Repair review" --config "$config" \
+  ASSET_UUID_1 ASSET_UUID_2
+./immich-album --album-id ALBUM_UUID --config "$config" \
+  --ids-file /path/to/more-ids.txt
+```
+
+A name creates an album or reuses a single owned album with that exact name.
+Duplicate names require `--album-id`. No IDs creates an empty album. Repeat
+`--ids-file` to combine files; repeated IDs are deduplicated. IDs must be UUID v4.
+All selected assets must be owned by the configured account and outside trash;
+preflight checks every ID before any writes. A dry run performs only reads.
+
+Requires `user.read`, `asset.read`, `album.read`, `album.create` (for new albums)
+and `albumAsset.create` (for additions). The server also checks access to share
+individual assets. Existing memberships are accepted on repeat runs. Photos remain
+in their original timeline/albums; the command never moves or deletes assets.
+
+Additions run in batches of 100. A partial failure stops further batches and returns
+nonzero, listing failed and unattempted IDs. Requests are not automatically retried.
+The album ID is printed before additions; after an interruption or uncertain network
+outcome, inspect the album and rerun with `--album-id`. An already-created album is
+left intact if adding assets fails. Concurrent album creation can still produce
+identical titles; avoid running two creators for the same name simultaneously.
+
 ## Shared local checksum cache
 
 Reconciliation, prepared-folder upload-risk audits and validation share SHA-1 and
@@ -863,26 +886,3 @@ checkpoint remains separate; `--no-checkpoint` disables both caches for validati
 Checks and dry runs may update the private cache, but leave source and extraction
 files unchanged. Reading source ZIP media and scanning embedded Live Photo IDs
 can still take time.
-
-## Test Immich credentials
-
-Create a private config from [account.example.ini](account.example.ini):
-
-```bash
-mkdir -p ~/.config/immich-ctl
-chmod 700 ~/.config/immich-ctl
-install -m 600 account.example.ini ~/.config/immich-ctl/ACCOUNT.ini
-```
-
-Replace `ACCOUNT` with a name for the account. Edit the file with your HTTPS
-Immich URL and API key, then run:
-
-```bash
-./immich-ping --config ~/.config/immich-ctl/ACCOUNT.ini
-```
-
-Use a separate INI file per user. `--config` is required. The key needs `user.read`.
-Ping makes one read-only request and prints the account name, email and user ID,
-without printing the key. It does not verify upload permissions.
-
-All commands and subcommands support `--help`.
