@@ -829,6 +829,8 @@ and prints the path to a new UTC-timestamped JSON file. It needs
 `user.read`, `asset.read`, `album.read` and `stack.read`, and uses the
 cursor-based metadata search introduced in Immich 3.2. It downloads no media.
 
+### What the snapshot records
+
 **Assets.** The manifest records asset IDs and server-reported SHA-1 checksums
 as lowercase hex. It includes owned assets without albums and covers timeline,
 archived, hidden and trashed assets visible to the API key. Each asset records
@@ -853,6 +855,8 @@ derive external-library hashes from file paths.
 **Snapshot scope and timing.** Locked assets require elevated access outside
 this API-key workflow. Take snapshots while uploads and album edits are idle,
 since the command can only retry when it detects an inconsistency.
+
+### When to take a snapshot
 
 **Phone-sync reconciliation.** After completing a bulk import, such as a
 Google Photos Takeout migration, take a baseline snapshot before enabling
