@@ -11,11 +11,47 @@ Standalone scripts for Immich and Google Photos Takeout archives.
 - For server upload-risk audits: `user.read` and `asset.read`; also `album.read`
   when the input has album memberships.
 - For creating albums or adding existing assets: see [album permissions](#create-an-album-and-add-existing-photos).
-- For extraction, recovery and upload: `immich-go` on PATH (tested with 0.32.0).
+- For extraction, recovery and upload: the [pinned `immich-go` version](.github/workflows/ci.yml) on PATH.
 - For `recover-companions` scanning/planning: `ffprobe` on PATH (from FFmpeg).
   Applying a saved plan does not require it; immich-go is not invoked.
 - For `immich-check-companions`: `ffprobe` on PATH; no server access is needed.
 - For development: [uv](https://docs.astral.sh/uv/).
+
+## Development
+
+From the repository root:
+
+```bash
+uv sync --locked --dev --group mutation
+make check
+uv run --locked ruff format .
+```
+
+Checks include:
+
+- Unit tests and Hypothesis property tests on synthetic archives.
+- Extraction/recovery integration tests when `immich-go` is installed; mandatory
+  against the pinned version in a separate CI job.
+- Ruff lint and formatting checks.
+- Mypy type checking for the scripts and shared modules.
+- Installed-command `--help` smoke checks.
+- Mutmut mutation testing of shared helpers in `immich_ctl/`.
+
+Mutation tests run on copies of the helpers; the extensionless CLI scripts are
+not mutated. Surviving mutations may reveal missing assertions or equivalent
+behaviour and do not fail the checks. Local output shows a summary; full output
+is saved to `mutants/check.log`. Inspect survivors with:
+
+```bash
+uv run --locked --no-sync mutmut results
+uv run --locked --no-sync mutmut browse
+```
+
+GitHub Actions runs the standard checks on Python 3.11–3.14 using synthetic data
+and no Immich credentials. Mutation testing runs locally through `make check`
+only.
+CI integrations use the real immich-go binary and synthetic archives; live Immich
+uploads and server metadata jobs still require a trial against a server.
 
 ## Migration runbook
 
@@ -83,8 +119,10 @@ Work on one account at a time; all server commands must use that account's INI.
    ```
 
 6. **Resolve findings and repair file types and filenames.** Use [fixes and recovery](#fixes-and-recovery)
-   for album names and manual recovery; record accepted uncertainties. These repairs
-   change the local extraction, preserving media bytes.
+   for album names and manual recovery. If reconciliation or the upload audit flags
+   identical files carrying album memberships, see [Consolidate byte-identical album copies](#consolidate-byte-identical-album-copies).
+   Record accepted uncertainties. These repairs change the local extraction, preserving
+   media bytes.
 
    After these repairs, use [companion recovery](#recover-omitted-companion-videos)
    for omitted motion clips. Rebuild the step 5 folder arguments after adding a folder.
@@ -100,7 +138,8 @@ Work on one account at a time; all server commands must use that account's INI.
    ```
 
    Review the [extracted companion check](#check-extracted-companion-metadata)
-   before uploading; it reports differences without changing sidecars.
+   before uploading. Exit code `2` means the check completed with findings to review.
+   Exit code `1` means the check failed to complete.
 
 7. **Repeat reconciliation and audit the prepared upload folders.** Reuse the album
    mapping if one was created. Resolve or explicitly accept findings in both reports
@@ -270,8 +309,8 @@ Add `--config` for a read-only comparison with your Immich library:
   albums sharing a relevant title. One matching destination album is normal reuse.
 - Flags identical input bytes with differing album memberships. For prepared
   folders, also flags identical files carrying any albums, even when memberships
-  agree: immich-go 0.32.0 can queue an empty asset ID for a skipped local duplicate
-  and fail an entire album request. `immich-upload-folder` blocks this case before
+  agree: the pinned immich-go version can queue an empty asset ID for a skipped
+  local duplicate and fail an entire album request. `immich-upload-folder` blocks this case before
   previews or uploads. Prepare one copy per checksum with all required memberships;
   keep the other copies outside upload folders. No files are removed automatically.
 - Repeat `--extracted` for recovery/reviewed folders. Omit it to inspect archive
@@ -342,26 +381,30 @@ and prints the path to a new UTC-timestamped JSON file. It needs
 `user.read`, `asset.read`, `album.read` and `stack.read`, and uses the
 cursor-based metadata search introduced in Immich 3.2. It downloads no media.
 
-The manifest records asset IDs and server-reported SHA-1 checksums as lowercase
-hex, including owned assets without albums. It covers timeline, archived,
-hidden and trashed assets visible to the API key. It records each accessible
-album by ID, including empty albums, shared albums and albums with the same
-name. Album `users` entries preserve each user ID and role, including the
-owner, when Immich provides them. The asset's `original_filename` and
-`file_created_at` retain Immich's filename and capture timestamp for
-comparison. `live_photo_video_id` records the link from a still to its motion
-asset. Each album also records its `description` and `cover_asset_id`.
-The `stacks` list records the configured account's stack IDs, member asset
-IDs and primary asset IDs. Owned assets carry `is_favorite`, which is null
-when Immich does not report it. The flag is also null for assets owned by
-someone else because Immich masks their favorite state.
-Unavailable fields are recorded as null. Shared album members
-whose checksums are withheld retain their IDs with
-`checksum: null`. The `checksum_kind` field identifies content hashes,
+**Assets.** The manifest records asset IDs and server-reported SHA-1 checksums
+as lowercase hex. It includes owned assets without albums and covers timeline,
+archived, hidden and trashed assets visible to the API key. Each asset records
+its Immich filename and capture timestamp as `original_filename` and
+`file_created_at`. The `live_photo_video_id` field links a still to its motion
+asset. The `is_favorite` field is null when Immich does not report it or when
+another user owns the asset, because Immich masks their favorite state.
+
+**Albums and stacks.** Each accessible album is recorded by ID with its member
+asset IDs, description and cover asset ID. This includes empty albums, shared
+albums and separate albums with the same name. The `users` entries preserve
+user IDs and roles, including the owner, when Immich provides them. The
+`stacks` list records the configured account’s stack IDs, member asset IDs and
+primary asset IDs.
+
+**Unavailable fields and checksums.** Unavailable fields are recorded as null.
+Shared album members whose checksums are withheld retain their asset IDs with
+`checksum: null`. The `checksum_kind` field distinguishes content hashes,
 external-library hashes, unverified hashes and unavailable hashes. Immich can
-derive external-library hashes from file paths. Locked assets require elevated
-access outside this API-key workflow. Only detected inconsistencies can trigger
-a retry, so take snapshots while uploads and album edits are idle.
+derive external-library hashes from file paths.
+
+**Snapshot scope and timing.** Locked assets require elevated access outside
+this API-key workflow. Take snapshots while uploads and album edits are idle,
+since the command can only retry when it detects an inconsistency.
 
 **Phone-sync reconciliation.** After completing a bulk import, such as a
 Google Photos Takeout migration, take a baseline snapshot before enabling
@@ -723,10 +766,11 @@ explicitly accepted; record the paths and decision for later validation.
   five seconds can trigger replacement or skipping, including against trash.
   Filename repair removes aliases but does not eliminate every collision; review
   the prepared-folder audit before uploading. Larger files do not prove higher quality.
-- immich-go 0.32.0 can stack same-stem, same-time images of different formats despite
-  the burst/RAW/HEIC `NoStack` settings. Assets remain separate; use **Unstack** in
+- The pinned immich-go version can stack same-stem, same-time images of different
+  formats despite the burst/RAW/HEIC `NoStack` settings. Assets remain separate; use **Unstack** in
   Immich's web interface if the grouping is unwanted.
-- The wrappers disable job pausing, but 0.32.0 still attempts to resume server jobs.
+- The pinned immich-go version attempts to resume server jobs even with job
+  pausing disabled by the wrappers.
   This can log a thumbnail-job **403** after successful uploads. The wrapper returns
   a failure for logged errors: inspect the actual entry and validate uploaded files
   before retrying. Asset, metadata, album and stack failures still require attention.
@@ -841,39 +885,3 @@ Ping makes one read-only request and prints the account name, email and user ID,
 without printing the key. It does not verify upload permissions.
 
 All commands and subcommands support `--help`.
-
-## Development
-
-From the repository root:
-
-```bash
-uv sync --locked --dev --group mutation # Set up dependencies
-make check                             # Run all checks
-uv run --locked ruff format .           # Apply formatting
-```
-
-Checks include:
-
-- Unit tests and Hypothesis property tests on synthetic archives.
-- Extraction/recovery integration tests when `immich-go` is installed; mandatory
-  against pinned 0.32.0 in a separate CI job.
-- Ruff lint and formatting checks.
-- Mypy type checking for the scripts and shared modules.
-- Installed-command `--help` smoke checks.
-- Mutmut mutation testing of shared helpers in `immich_ctl/`.
-
-Mutation tests run on copies of the helpers; the extensionless CLI scripts are
-not mutated. Surviving mutations may reveal missing assertions or equivalent
-behaviour and do not fail the checks. Local output shows a summary; full output
-is saved to `mutants/check.log`. Inspect survivors with:
-
-```bash
-uv run --locked --no-sync mutmut results
-uv run --locked --no-sync mutmut browse
-```
-
-GitHub Actions runs the standard checks on Python 3.11–3.14 using synthetic data
-and no Immich credentials. Mutation testing runs locally through `make check`
-only.
-CI integrations use the real immich-go binary and synthetic archives; live Immich
-uploads and server metadata jobs still require a trial against a server.
