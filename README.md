@@ -387,8 +387,8 @@ unambiguous metadata.
 
 ### Recover omitted numbered files
 
-Recover missing numbered files that have their own matching Takeout metadata.
-Run this separately from numbered-edit recovery.
+Recover missing numbered files, such as `IMG_0009(1).PNG`, that have their own
+matching Takeout metadata. Run this separately from numbered-edit recovery.
 
 ```bash
 ./immich-takeout recover-numbered --date-range 2022 \
@@ -692,7 +692,7 @@ the prepared folders against Immich to spot collisions and other upload risks.
 ```
 
 Pass all ZIP parts from one export. The read-only report counts numbered media
-and `-edited` variants by capture year, separating direct sidecar matches,
+such as `IMG_0009(1).PNG` and `-edited` variants by capture year, separating direct sidecar matches,
 candidate original sidecars, ambiguous associations and missing metadata.
 Add `--details` for filenames and proposed sidecars, or `--json` for the full report.
 Files with unresolved, missing or conflicting dates appear under `Unknown`.
