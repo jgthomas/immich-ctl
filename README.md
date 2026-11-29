@@ -55,6 +55,9 @@ uploads and server metadata jobs still require a trial against a server.
 
 ## Migration runbook
 
+Use this workflow to migrate a Takeout export one year at a time, review what will
+upload, and verify what arrived in Immich.
+
 Run from the repository root in Bash, using all ZIP parts from the same export.
 `--output` creates a new folder; `--extracted` reads an existing folder.
 Add `--dry-run` to extraction, recovery or repair commands to preview local changes.
@@ -75,7 +78,8 @@ containing the Immich server URL and that account's API key.
    config="$HOME/.config/immich-ctl/ACCOUNT.ini"
    ```
 
-2. **Query and audit the export.** Check candidate counts, albums and numbered-file patterns.
+2. **Query and audit the export.** Check candidate counts, albums and numbered
+   files with suffixes like `(1)` before the extension, such as `IMG_0009(1).PNG`.
 
    ```bash
    ./immich-takeout query --date-range "$trial_year" "${archives[@]}"
@@ -126,7 +130,8 @@ containing the Immich server URL and that account's API key.
    media bytes.
 
    After these repairs, use [companion recovery](#recover-omitted-companion-videos)
-   for omitted motion clips. Rebuild the step 5 folder arguments after adding a folder.
+   for omitted motion clips, primarily the short videos that accompany iOS
+   Live Photos. Rebuild the step 5 folder arguments after adding a folder.
 
    ```bash
    for folder in "${folders[@]}"; do
@@ -188,6 +193,8 @@ Keep the ZIPs and Google Photos until independent backup and restore testing are
 
 ## Test Immich credentials
 
+Check that you can reach Immich and that the API key belongs to the intended account.
+
 Create a private config from [account.example.ini](account.example.ini):
 
 ```bash
@@ -211,7 +218,8 @@ All commands and subcommands support `--help`.
 
 ## Describe a Takeout export
 
-Report photos and videos by capture year and album, plus metadata-to-file coverage.
+Use the year and album counts to plan the migration and spot gaps between the
+export's metadata and its media files.
 Supply all ZIP parts from **one person's export** together:
 
 ```bash
@@ -237,8 +245,10 @@ When interpreting the report:
 
 ## Select dates from a Takeout export
 
-`immich-takeout` queries metadata, extracts a local archive, or uploads directly
-from the ZIPs. Pass all ZIP parts from one export together. Dates are UTC and
+Use capture dates to work through the export in batches. `immich-takeout` can
+query, extract or upload the selected dates.
+
+Pass all ZIP parts from one export together. Dates are UTC and
 inclusive: `2022`, `2022-07`, `2022-07-15`, `2020,2022`, or
 `2022-07-15,2023-01-05`.
 
@@ -299,6 +309,9 @@ inclusive: `2022`, `2022-07`, `2022-07-15`, `2020,2022`, or
 
 ## Reconcile Takeout files with extracted folders
 
+Compare the prepared folders with the original Takeout to catch missing media,
+changed metadata and unexpected files before uploading.
+
 ```bash
 ./immich-takeout reconcile --date-range 2022 \
   --extracted /path/to/extracted-2022 --extracted /path/to/recovered-2022 \
@@ -335,6 +348,9 @@ inclusive: `2022`, `2022-07`, `2022-07-15`, `2020,2022`, or
 
 ## Fixes and recovery
 
+Recover media missed by extraction and correct local files or metadata so Immich
+receives the intended photos, videos and album memberships.
+
 Apply only the fixes needed by your reports. Keep the original ZIPs unchanged;
 reconcile repaired files and repeat the upload-risk audit before uploading.
 Generated `.JSON` sidecars are read by immich-go; Immich web/mobile uploads do
@@ -342,7 +358,8 @@ not interpret them. Keep manifests and mappings outside upload folders.
 
 ### Recover omitted numbered edits
 
-Compare numbered edits in the ZIPs against an existing extraction by SHA-256:
+Recover edited versions missed by extraction when their original files provide
+unambiguous metadata.
 
 ```bash
 ./immich-takeout recover --date-range 2022 --extracted /path/to/extracted-2022 \
@@ -370,7 +387,8 @@ Compare numbered edits in the ZIPs against an existing extraction by SHA-256:
 
 ### Recover omitted numbered files
 
-Run ordinary numbered-file recovery separately from numbered-edit recovery:
+Recover missing numbered files that have their own matching Takeout metadata.
+Run this separately from numbered-edit recovery.
 
 ```bash
 ./immich-takeout recover-numbered --date-range 2022 \
@@ -395,8 +413,8 @@ reapply any album-name mapping repairs before uploading.
 
 ### Check extracted companion metadata
 
-Check videos already present in prepared folders against their identifier-matched
-stills and their own embedded dates/GPS:
+Compare motion clips' upload metadata with their matching stills and embedded
+dates and GPS to spot discrepancies before upload.
 
 ```bash
 ./immich-check-companions /path/to/extracted-year /path/to/recovered-videos --json \
@@ -431,8 +449,9 @@ stills and their own embedded dates/GPS:
 
 ### Recover omitted companion videos
 
-After repairing file types and filenames, use prepared extraction folders as the
-metadata reference for omitted motion videos:
+Recover motion clips missed by extraction, primarily the video components of
+iOS Live Photos, so they can be uploaded alongside their stills. Repair file
+types and filenames first so the prepared stills can serve as the metadata reference.
 
 ```bash
 ./immich-takeout recover-companions --date-range "$trial_year" \
@@ -477,7 +496,8 @@ archive metadata inspection or video probing:
 
 ### Extract individual files for manual review
 
-Copy explicitly named files into a new directory, preserving their paths beneath
+Inspect individual files that need a manual decision about recovery or metadata.
+The extractor copies them into a new directory, preserving their paths beneath
 Google Photos. Repeat `--member` to select more files, including source JSON if
 wanted. Paths are exact and case-sensitive; no wildcard expansion or automatic
 sidecar selection is performed.
@@ -505,9 +525,9 @@ may remain findings even after a reviewed manual recovery.
 
 ### Repair misleading image extensions
 
-Some Takeout files contain JPEG data despite `.HEIC` or `.PNG` names. In Immich,
-JPEGs named `.HEIC` can lose orientation metadata and appear stretched in the web
-viewer. Correct known JPEG/PNG extensions before the first upload:
+Correct misleading JPEG or PNG extensions before the first upload. For example,
+JPEGs named `.HEIC` can lose orientation metadata and appear stretched in Immich's
+web viewer.
 
 ```bash
 ./immich-repair-filetypes "$normal_extract" \
@@ -537,7 +557,8 @@ same bytes again normally hits checksum deduplication.
 
 ### Repair extracted filenames
 
-Align each native JSON sidecar's `fileName` with its actual media filename:
+Align each sidecar's `fileName` with its media filename so stale names do not
+cause distinct files to collide during upload.
 
 ```bash
 ./immich-repair-filenames /path/to/extracted-2022
@@ -559,8 +580,8 @@ audit after repair. It does not repair metadata already uploaded to Immich.
 
 ### Consolidate byte-identical album copies
 
-After aligning filenames, preview which redundant copies can move out of an
-extraction:
+After aligning filenames, consolidate byte-identical copies that carry album
+memberships so immich-go can add the retained file to every intended album.
 
 ```bash
 ./immich-repair-duplicates "$normal_extract" --dry-run
@@ -580,7 +601,8 @@ Keep the backup outside the upload inputs and rerun the upload audit after apply
 
 ### Separate duplicate album names
 
-Append each source album's UTC date to duplicate titles in extracted JSON:
+Give different source albums distinct titles so their memberships stay separate
+in Immich. The default repair appends each source album's UTC date.
 
 ```bash
 ./immich-repair-album-names --title "Trip" \
@@ -617,6 +639,7 @@ Reapply it after re-extraction or additional recovery, then audit prepared folde
 
 ### Review ambiguous metadata and album associations
 
+Review uncertain dates and album memberships before accepting them for upload.
 A file can match the source bytes while its metadata association remains uncertain.
 For example, one extensionless Takeout JSON title can match a JPG and a GIF;
 immich-go creates separate sidecars using the same timestamp. Accept that timestamp
@@ -634,6 +657,9 @@ Keep genuinely unresolved files out of upload folders unless their uncertainty i
 explicitly accepted; record the paths and decision for later validation.
 
 ### Review upload behaviour and logs
+
+Use the logs to understand skips, replacements and errors before deciding whether
+to retry an upload.
 
 - Byte-identical copies may be skipped; compare distinct checksums rather than
   expecting one server asset per local file.
@@ -657,6 +683,9 @@ explicitly accepted; record the paths and decision for later validation.
   they were preserved; compare with original Takeout metadata when needed.
 
 ## Audit Takeout files and upload risks
+
+Use the export audit to find files that may need recovery. Before uploading, audit
+the prepared folders against Immich to spot collisions and other upload risks.
 
 ```bash
 ./immich-takeout audit ~/Downloads/takeout-EXPORT-*.zip
@@ -718,7 +747,8 @@ are still read separately when needed for full metadata and checksum checks.
 
 ## Upload an extracted folder
 
-Keep the extracted media and `.JSON` sidecars together. Preview the upload:
+Upload reviewed media with its prepared metadata and album memberships. Keep the
+media and `.JSON` sidecars together and preview the upload first.
 
 ```bash
 ./immich-upload-folder /path/to/extracted-2022 \
@@ -743,7 +773,8 @@ keep the original Takeout ZIPs.
 
 ## Validate an extracted folder against Immich
 
-After uploading, check the extracted files against the same user's library:
+Check that the uploaded media, supported metadata and expected album memberships
+are present in the intended Immich library.
 
 ```bash
 ./immich-validate-folder /path/to/extracted-2022 \
@@ -784,6 +815,9 @@ After uploading, check the extracted files against the same user's library:
   duplicates, original downloads or backup restoration. Keep the Takeout ZIPs.
 
 ## Snapshot assets and album memberships
+
+Record the account's asset inventory and album memberships so you can compare
+changes after phone sync or rebuild relationships from a backup.
 
 ```bash
 ./immich-snapshot --config "$config" --output-dir /path/to/snapshots
@@ -840,7 +874,8 @@ snapshot scope.
 
 ## Create an album and add existing photos
 
-Use exact asset UUIDs, as positional arguments or a whitespace-separated text file:
+Group specific assets for review or rebuild an album from known asset IDs.
+Supply exact UUIDs as positional arguments or in a whitespace-separated text file.
 
 ```bash
 ./immich-album --name "Repair review" --config "$config" \
@@ -870,6 +905,9 @@ left intact if adding assets fails. Concurrent album creation can still produce
 identical titles; avoid running two creators for the same name simultaneously.
 
 ## Shared local checksum cache
+
+Reuse hashes for unchanged local files so repeated checks spend less time
+reading media.
 
 Reconciliation, prepared-folder upload-risk audits and validation share SHA-1 and
 SHA-256 hashes in `${XDG_CACHE_HOME:-~/.cache}/immich-ctl/local-hashes.sqlite3`.
