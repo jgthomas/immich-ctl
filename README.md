@@ -58,7 +58,8 @@ uploads and server metadata jobs still require a trial against a server.
 Run from the repository root in Bash, using all ZIP parts from the same export.
 `--output` creates a new folder; `--extracted` reads an existing folder.
 Add `--dry-run` to extraction, recovery or repair commands to preview local changes.
-Work on one account at a time; all server commands must use that account's INI.
+Work on one account at a time. For every server command, use the INI file
+containing the Immich server URL and that account's API key.
 
 1. **Set the year, paths and account.** Keep the album mapping outside upload folders.
 
