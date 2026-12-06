@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Plan recovery of originals and albums from one Immich account backup."""
+
+import sys
+
+from immich_ctl.restore import main
+
+if __name__ == "__main__":
+    sys.exit(main())

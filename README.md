@@ -6,11 +6,7 @@ Standalone scripts for Immich and Google Photos Takeout archives.
 
 - **Python 3.11+**. The Takeout script uses `datetime.UTC`, introduced in Python 3.11.
 - No third-party runtime packages.
-- For `immich-ping`: your Immich server URL and an API key with `user.read` permission.
-- For validation: an API key with `user.read`, `asset.read` and `album.read` permissions.
-- For server upload-risk audits: `user.read` and `asset.read`; also `album.read`
-  when the input has album memberships.
-- For creating albums or adding existing assets: see [album permissions](#create-an-album-and-add-existing-photos).
+- For server commands: your Immich server URL and an API key.
 - For extraction, recovery and upload: the [pinned `immich-go` version](.github/workflows/ci.yml) on PATH.
 - For `recover-companions` scanning/planning: `ffprobe` on PATH (from FFmpeg).
   Applying a saved plan does not require it; immich-go is not invoked.
@@ -210,9 +206,8 @@ Immich URL and API key, then run:
 ./immich-ping --config ~/.config/immich-ctl/ACCOUNT.ini
 ```
 
-Use a separate INI file per user. `--config` is required. The key needs `user.read`.
-Ping makes one read-only request and prints the account name, email and user ID,
-without printing the key. It does not verify upload permissions.
+Use a separate INI file per user. `--config` is required.
+Ping makes one read-only request and prints the account name, email and user ID.
 
 All commands and subcommands support `--help`.
 
@@ -825,9 +820,8 @@ changes after phone sync or rebuild relationships from a backup.
 
 Use an existing writable directory on a filesystem that supports hard links
 for atomic publication. The command checks this before contacting Immich
-and prints the path to a new UTC-timestamped JSON file. It needs
-`user.read`, `asset.read`, `album.read` and `stack.read`, and uses the
-cursor-based metadata search introduced in Immich 3.2. It downloads no media.
+and prints the path to a new UTC-timestamped JSON file. It uses the
+cursor-based metadata search introduced in Immich 3.2 and downloads no media.
 
 ### What the snapshot records
 
@@ -871,10 +865,71 @@ asset IDs before rebuilding the albums from the manifest. Other checksum kinds
 need independent file verification. Check archive coverage before a
 restore, especially for shared and trashed assets. Restoring access requires
 mapping the recorded user IDs to destination accounts. Public sharing links
-are outside the snapshot's scope. Remap both ends of each Live Photo link,
-album covers and stack members to destination asset IDs. Those source IDs
-remain in the manifest even if the assets they reference fall outside the
-snapshot scope.
+are outside the snapshot's scope. Live Photo links, album covers, and stack
+members refer to source asset IDs. Those IDs remain in the manifest even
+if the referenced assets fall outside the snapshot scope. See the restore
+command below for the relationships it can recreate.
+
+## Preview or apply a backup restore
+
+Check one account’s `immich-archiver` archive against its saved
+`immich-snapshot` before setting up a destination:
+
+```bash
+./immich-restore --archive /path/to/account/archive --snapshot /path/to/snapshot.json
+```
+
+The preview runs offline. It matches sidecars by source asset ID, checks the
+originals against the snapshot checksums, and validates the metadata needed
+to upload each asset. It lists complete owned albums, including empty
+albums, and reports members that depend on another account. It exits with status
+1 if it finds a problem such as a missing original, an unverifiable checksum or
+ambiguous identical content.
+
+The default scope is all non-trashed assets owned by the snapshot account.
+Albums that include trashed members are deferred because their exact membership
+falls outside that scope. If an asset has several archive copies, the preview
+uses the first copy whose bytes and required upload metadata pass validation.
+Supply `--asset-ids-file FILE` to check a subset with one source ID per line.
+The preview includes linked Live Photo motion assets and defers albums with
+members outside the selection. It rejects a Live Photo whose motion video is
+visible on the timeline because Immich would hide the video when linking it. Supply the directory containing the originals
+and sidecars as `--archive`, with the snapshot JSON kept separately.
+
+To restore the verified plan, use a destination account and a private state
+file outside the archive. Run one account at a time. Start with a fresh
+destination account for a complete recovery test.
+
+```bash
+./immich-restore --archive /path/to/account/archive --snapshot /path/to/snapshot.json \
+  --apply --config /path/to/destination.ini --state /path/to/restore.sqlite
+```
+
+The command checks the archive before contacting the destination. It uploads originals first, including motion
+videos before their Live Photo stills, then creates complete owned albums.
+It uses snapshot visibility and preserves recorded filenames and known
+favourites. It verifies destination ownership, reported checksums, filenames,
+visibility, known favourite state, motion links, and exact album membership.
+For capture time it uses the snapshot when available and the sidecar otherwise.
+The modification time comes from the sidecar. Immich may rederive capture
+times from embedded metadata.
+
+Albums deferred by the preview remain deferred during apply. Saved album
+covers and asset stacks are reported as deferred. Immich may choose a
+different album cover even when the restored membership matches exactly.
+
+To resume, repeat the same command with the **same state file**. It binds the
+plan and mappings to the destination account and checks that saved assets and
+albums still match. Keep that file after a successful run if you may repeat
+the restore. A new state file represents a new run and can create new albums
+even when names match those already on the destination.
+
+If album creation was interrupted and its outcome is unknown, inspect the
+destination before resuming. If the album exists, add `--adopt-album DESTINATION_ID`
+to verify and record it. If you have confirmed that no album was created,
+add `--retry-pending-album SOURCE_ID` to retry that creation. Use the source ID
+from the error message. Cross-account album resolution and sharing permissions
+are outside this command's current scope.
 
 ## Create an album and add existing photos
 
@@ -896,10 +951,8 @@ Duplicate names require `--album-id`. No IDs creates an empty album. Repeat
 All selected assets must be owned by the configured account and outside trash;
 preflight checks every ID before any writes. A dry run performs only reads.
 
-Requires `user.read`, `asset.read`, `album.read`, `album.create` (for new albums)
-and `albumAsset.create` (for additions). The server also checks access to share
-individual assets. Existing memberships are accepted on repeat runs. Photos remain
-in their original timeline/albums; the command never moves or deletes assets.
+Existing memberships are accepted on repeat runs. Photos remain in their
+original timeline and albums.
 
 Additions run in batches of 100. A partial failure stops further batches and returns
 nonzero, listing failed and unattempted IDs. Requests are not automatically retried.

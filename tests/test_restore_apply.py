@@ -1,0 +1,587 @@
+import base64
+import hashlib
+import io
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+from immich_ctl.restore import main
+
+
+class RestoreApplyTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.archive = self.root / "archive"
+        self.archive.mkdir()
+        self.state = self.root / "resume.sqlite"
+        self.config = self.root / "destination.ini"
+        self.snapshot = self.root / "snapshot.json"
+        self.owner = str(uuid4())
+        self.source = str(uuid4())
+        self.assets = {}
+        self.albums = {}
+        self.posts = []
+        self.lose_upload = False
+        self.lose_album = False
+        self.truncate_upload = False
+        self.truncate_album = False
+        self.reject_album = False
+        self.asset_detail_override = {}
+        self.upload_fields = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(1)
+
+            def log_message(self, *args):
+                pass
+
+            def respond(self, body, status=200):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def truncated_response(self):
+                self.send_response(201)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"20\r\n{")
+                self.close_connection = True
+
+            def do_GET(self):
+                path = self.path
+                if path == "/api/users/me":
+                    self.respond({"id": test.owner})
+                elif path.startswith("/api/assets/"):
+                    self.respond(
+                        {**test.assets[path.rsplit("/", 1)[-1]], **test.asset_detail_override}
+                    )
+                elif path.startswith("/api/albums/"):
+                    self.respond(test.albums[path.rsplit("/", 1)[-1]])
+                else:
+                    self.respond({}, 404)
+
+            def do_POST(self):
+                if self.headers.get("x-api-key") != "test-token":
+                    self.respond({}, 401)
+                    return
+                if "Content-Length" not in self.headers:
+                    self.respond({}, 411)
+                    return
+                try:
+                    body = self.rfile.read(int(self.headers["Content-Length"]))
+                except TimeoutError:
+                    self.respond({}, 408)
+                    return
+                if self.path == "/api/search/metadata":
+                    query = json.loads(body)["filter"]
+                    albums = query.get("albumIds")
+                    items = list(test.assets.values())
+                    if albums:
+                        (album,) = albums["any"]
+                        items = [
+                            test.assets[identity] for identity in test.albums[album]["assetIds"]
+                        ]
+                    self.respond({"assets": {"items": items, "nextCursor": None}})
+                    return
+                test.posts.append(self.path)
+                identity = str(uuid4())
+                if self.path == "/api/assets":
+                    header = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n"
+                    message = BytesParser(policy=policy.default).parsebytes(header.encode() + body)
+                    parts = {
+                        part.get_param("name", header="content-disposition"): part.get_payload(
+                            decode=True
+                        )
+                        for part in message.iter_parts()
+                    }
+                    if (
+                        not {
+                            "assetData",
+                            "filename",
+                            "fileCreatedAt",
+                            "fileModifiedAt",
+                            "visibility",
+                        }
+                        <= parts.keys()
+                    ):
+                        self.respond({}, 400)
+                        return
+                    test.upload_fields.append(parts)
+                    checksum = base64.b64encode(hashlib.sha1(parts["assetData"]).digest()).decode()
+                    motion = parts.get("livePhotoVideoId")
+                    if motion:
+                        motion_asset = test.assets[motion.decode()]
+                        if motion_asset["visibility"] == "timeline":
+                            motion_asset["visibility"] = "hidden"
+                    test.assets[identity] = {
+                        "id": identity,
+                        "ownerId": test.owner,
+                        "checksum": checksum,
+                        "isTrashed": False,
+                        "visibility": parts["visibility"].decode(),
+                        "originalFileName": parts["filename"].decode(),
+                        "isFavorite": parts.get("isFavorite", b"false") == b"true",
+                        "livePhotoVideoId": motion.decode() if motion else None,
+                    }
+                    if test.lose_upload:
+                        test.lose_upload = False
+                        self.close_connection = True
+                        return
+                    if test.truncate_upload:
+                        test.truncate_upload = False
+                        self.truncated_response()
+                        return
+                    self.respond({"id": identity, "status": "created"}, 201)
+                elif self.path == "/api/albums":
+                    if test.reject_album:
+                        test.reject_album = False
+                        self.respond({}, 403)
+                        return
+                    test.albums[identity] = {
+                        **json.loads(body),
+                        "id": identity,
+                        "ownerId": test.owner,
+                    }
+                    if test.lose_album:
+                        test.lose_album = False
+                        self.close_connection = True
+                        return
+                    if test.truncate_album:
+                        test.truncate_album = False
+                        self.truncated_response()
+                        return
+                    self.respond(test.albums[identity], 201)
+                else:
+                    self.respond({}, 404)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.config.write_text(
+            f"[immich]\nserver = http://127.0.0.1:{server.server_port}\napi_key = test-token\n"
+        )
+        self.data = {
+            "schema_version": 1,
+            "account_id": self.source,
+            "checksum_algorithm": "sha1",
+            "assets": [],
+            "albums": [],
+        }
+
+    def add_asset(self, filename, motion=None, visibility="timeline", identity=None):
+        identity = identity or str(uuid4())
+        data = filename.encode()
+        self.data["assets"].append(
+            {
+                "id": identity,
+                "owner_id": self.source,
+                "is_trashed": False,
+                "checksum_kind": "content",
+                "checksum": hashlib.sha1(data).hexdigest(),
+                "live_photo_video_id": motion,
+                "visibility": visibility,
+            }
+        )
+        (self.archive / filename).write_bytes(data)
+        (self.archive / (filename + ".json")).write_text(
+            json.dumps(
+                {
+                    "id": identity,
+                    "ownerId": self.source,
+                    "originalFileName": filename,
+                    "fileCreatedAt": "2020-01-01T00:00:00Z",
+                    "fileModifiedAt": "2020-01-01T00:00:00Z",
+                    "visibility": visibility,
+                }
+            )
+        )
+        return identity
+
+    def add_album(self, name, members):
+        identity = str(uuid4())
+        self.data["albums"].append(
+            {
+                "id": identity,
+                "name": name,
+                "description": "test description",
+                "asset_ids": members,
+                "users": [{"user_id": self.source, "role": "owner"}],
+            }
+        )
+        return identity
+
+    def apply(self, *extra):
+        self.snapshot.write_text(json.dumps(self.data))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = main(
+                [
+                    "--archive",
+                    str(self.archive),
+                    "--snapshot",
+                    str(self.snapshot),
+                    "--apply",
+                    "--config",
+                    str(self.config),
+                    "--state",
+                    str(self.state),
+                    *extra,
+                ]
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_restore_resumes_lost_upload_and_reuses_ids_with_duplicate_album_names(self):
+        motion = self.add_asset(
+            "motion.mov", visibility="hidden", identity="ffffffff-0000-4000-8000-000000000000"
+        )
+        still = self.add_asset(
+            "still.jpg", motion=motion, identity="00000000-0000-4000-8000-000000000000"
+        )
+        self.add_album("Same name", [still])
+        self.add_album("Same name", [])
+        self.lose_upload = True
+        self.assertEqual(self.apply()[0], 1)
+        self.assertEqual(len(self.assets), 1)
+        self.assertFalse(self.albums)
+
+        code, _, error = self.apply()
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(len(self.assets), 2)
+        hidden = next(asset for asset in self.assets.values() if asset["visibility"] == "hidden")
+        photo = next(asset for asset in self.assets.values() if asset["visibility"] == "timeline")
+        self.assertEqual(photo["livePhotoVideoId"], hidden["id"])
+        self.assertEqual(
+            sorted(album["assetIds"] for album in self.albums.values()), [[], [photo["id"]]]
+        )
+        self.assertEqual(
+            [fields["filename"] for fields in self.upload_fields], [b"motion.mov", b"still.jpg"]
+        )
+        self.assertEqual(self.upload_fields[1]["fileCreatedAt"], b"2020-01-01T00:00:00+00:00")
+        self.assertEqual(self.upload_fields[1]["fileModifiedAt"], b"2020-01-01T00:00:00+00:00")
+        self.assertTrue(
+            all(album["description"] == "test description" for album in self.albums.values())
+        )
+        self.assertEqual(self.posts.count("/api/assets"), 2)
+        self.assertEqual(self.posts.count("/api/albums"), 2)
+        self.posts.clear()
+        self.assertEqual(self.apply()[0], 0)
+        self.assertFalse(self.posts)
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+
+        self.owner = str(uuid4())
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("different plan or destination", error)
+        self.assertFalse(self.posts)
+
+    def test_lost_album_response_requires_verified_adoption(self):
+        source = self.add_asset("still.jpg")
+        self.add_album("Test", [source])
+        self.lose_album = True
+        self.assertEqual(self.apply()[0], 1)
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Creation outcome unknown", error)
+        (album,) = self.albums.values()
+        members = album["assetIds"]
+        album["assetIds"] = []
+        code, _, error = self.apply("--adopt-album", album["id"])
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the plan", error)
+        album["assetIds"] = members
+        self.assertEqual(self.apply("--adopt-album", album["id"])[0], 0)
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts, ["/api/assets", "/api/albums"])
+
+    def test_explicit_retry_for_rejected_album_creation(self):
+        source = self.add_album("Empty", [])
+        self.reject_album = True
+        self.assertEqual(self.apply()[0], 1)
+        self.assertFalse(self.albums)
+        self.assertEqual(self.apply()[0], 1)
+        self.assertEqual(self.apply("--retry-pending-album", source)[0], 0)
+        self.assertEqual(len(self.albums), 1)
+
+    def test_corrupt_original_prevents_writes_or_state_creation(self):
+        self.add_asset("still.jpg")
+        (self.archive / "still.jpg").write_bytes(b"damaged")
+        self.assertEqual(self.apply()[0], 1)
+        self.assertFalse(self.posts)
+        self.assertFalse(self.state.exists())
+
+    def test_resume_refuses_missing_or_replaced_saved_asset(self):
+        source = self.add_asset("still.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        ((destination, asset),) = self.assets.items()
+        self.posts.clear()
+        for replacement in (None, str(uuid4())):
+            with self.subTest(replacement=replacement):
+                self.assets.clear()
+                if replacement:
+                    self.assets[replacement] = {**asset, "id": replacement}
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn(
+                    f"Saved destination asset for {source} is missing or has changed", error
+                )
+                self.assertFalse(self.posts)
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(
+                db.execute("SELECT kind, source, destination FROM restore_ids").fetchall(),
+                [("asset", source, destination)],
+            )
+
+    def test_resume_refuses_changed_asset_metadata(self):
+        self.add_asset("still.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        (asset,) = self.assets.values()
+        original = asset.copy()
+        foreign_id = str(uuid4())
+        self.assets = {
+            foreign_id: {**original, "id": foreign_id, "ownerId": str(uuid4())},
+            **self.assets,
+        }
+        self.posts.clear()
+        self.assertEqual(self.apply()[0], 0)
+        for changes in (
+            {"visibility": "archive"},
+            {"livePhotoVideoId": str(uuid4())},
+            {"isTrashed": True},
+            {"ownerId": str(uuid4())},
+        ):
+            with self.subTest(changes=changes):
+                asset.update(original | changes)
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn("destination", error.lower())
+                self.assertFalse(self.posts)
+
+    def test_upload_discards_unverified_destination_responses(self):
+        self.add_asset("still.jpg")
+        self.add_album("Must stay uncreated", [])
+        for changes in (
+            {"id": str(uuid4())},
+            {"ownerId": str(uuid4())},
+            {"checksum": "different"},
+            {"visibility": "archive"},
+            {"isTrashed": True},
+        ):
+            with self.subTest(changes=changes):
+                self.assets.clear()
+                self.asset_detail_override = changes
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn("destination", error.lower())
+                self.assertFalse(self.albums)
+                with closing(sqlite3.connect(self.state)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT COUNT(*) FROM restore_ids").fetchone(), (0,)
+                    )
+
+    def test_ambiguous_existing_matches_are_not_adopted(self):
+        self.add_asset("still.jpg")
+        self.lose_upload = True
+        self.assertEqual(self.apply()[0], 1)
+        (existing,) = self.assets.values()
+        other = str(uuid4())
+        self.assets[other] = {**existing, "id": other}
+        self.posts.clear()
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Ambiguous or trashed", error)
+        self.assertFalse(self.posts)
+
+    def test_state_file_cannot_be_an_input_or_inside_archive(self):
+        self.add_asset("still.jpg")
+        for target in (self.archive / "state.sqlite", self.snapshot, self.config):
+            with self.subTest(target=target):
+                code, _, error = self.apply("--state", str(target))
+                self.assertEqual(code, 1)
+                self.assertIn("outside the archive and separate from input files", error)
+                self.assertFalse(self.posts)
+        self.assertFalse((self.archive / "state.sqlite").exists())
+
+    def test_same_account_and_changed_plan_are_refused(self):
+        self.add_asset("still.jpg")
+        destination = self.owner
+        self.owner = self.source
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("destination account is the source account", error)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.posts)
+        self.owner = destination
+        self.assertEqual(self.apply()[0], 0)
+        self.posts.clear()
+        self.add_album("Changed plan", [])
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("different plan or destination", error)
+        self.assertFalse(self.posts)
+
+    def test_resume_detects_album_description_drift(self):
+        self.add_album("Empty", [])
+        self.assertEqual(self.apply()[0], 0)
+        (album,) = self.albums.values()
+        album["description"] = "changed by another user"
+        self.posts.clear()
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the plan", error)
+        album["description"] = "test description"
+        album["id"] = str(uuid4())
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the plan", error)
+        self.assertFalse(self.posts)
+
+    def test_album_recovery_requires_pending_creation(self):
+        self.add_asset("still.jpg")
+        source = self.add_album("Empty", [])
+        for flag, identity in (("--adopt-album", str(uuid4())), ("--retry-pending-album", source)):
+            with self.subTest(flag=flag):
+                code, _, error = self.apply(flag, identity)
+                self.assertEqual(code, 1)
+                self.assertIn("no pending album creation", error)
+                self.assertFalse(self.posts)
+
+    def test_invalid_upload_metadata_stops_before_writes(self):
+        self.add_asset("still.jpg")
+        path = self.archive / "still.jpg.json"
+        metadata = json.loads(path.read_bytes())
+        for fields, message in (
+            ({"originalFileName": ""}, "Invalid original filename"),
+            ({"originalFileName": "line\nbreak.jpg"}, "Invalid original filename"),
+            ({"fileModifiedAt": "2020-01-01"}, "Invalid fileModifiedAt"),
+        ):
+            with self.subTest(fields=fields):
+                path.write_text(json.dumps(metadata | fields))
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn(message, error)
+                self.assertFalse(self.posts)
+                self.assertFalse(self.state.exists())
+
+    def test_snapshot_visibility_and_filename_override_stale_sidecar(self):
+        self.add_asset("old-name.jpg")
+        self.data["assets"][0].update(visibility="archive", original_filename="new-name.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        (asset,) = self.assets.values()
+        self.assertEqual(asset["visibility"], "archive")
+        self.assertEqual(asset["originalFileName"], "new-name.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts, ["/api/assets"])
+
+    def test_refuses_checksum_match_with_different_destination_filename(self):
+        self.add_asset("still.jpg")
+        self.lose_upload = True
+        self.assertEqual(self.apply()[0], 1)
+        (asset,) = self.assets.values()
+        asset["originalFileName"] = "different.jpg"
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("filename", error)
+        self.assertEqual(self.posts, ["/api/assets"])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM restore_ids").fetchone(), (0,))
+
+    def test_truncated_write_responses_keep_progress_recoverable(self):
+        source = self.add_asset("still.jpg")
+        album_id = self.add_album("Test", [source])
+        self.truncate_upload = True
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Upload outcome unknown", error)
+        self.assertEqual(self.posts, ["/api/assets"])
+
+        self.truncate_album = True
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("operation outcome is unknown", error)
+        self.assertEqual(self.posts, ["/api/assets", "/api/albums"])
+
+        (album,) = self.albums.values()
+        code, _, error = self.apply("--retry-pending-album", str(uuid4()))
+        self.assertEqual(code, 1)
+        self.assertIn(f"Creation outcome unknown for source album {album_id}", error)
+        self.assertEqual(self.posts, ["/api/assets", "/api/albums"])
+        self.assertEqual(self.apply("--adopt-album", album["id"])[0], 0)
+        self.assertEqual(self.posts, ["/api/assets", "/api/albums"])
+
+    def test_known_favourites_are_restored_and_verified_on_resume(self):
+        self.add_asset("starred.jpg")
+        self.data["assets"][0]["is_favorite"] = True
+        self.add_asset("unstarred.jpg")
+        self.data["assets"][1]["is_favorite"] = False
+        self.add_asset("unknown.jpg")
+        self.data["assets"][2]["is_favorite"] = None
+        self.assertEqual(self.apply()[0], 0)
+        fields = {part["filename"]: part.get("isFavorite") for part in self.upload_fields}
+        self.assertEqual(
+            fields, {b"starred.jpg": b"true", b"unstarred.jpg": b"false", b"unknown.jpg": None}
+        )
+        assets = {a["originalFileName"]: a for a in self.assets.values()}
+        assets["unknown.jpg"]["isFavorite"] = True
+        self.posts.clear()
+        self.assertEqual(self.apply()[0], 0)
+        assets["starred.jpg"]["isFavorite"] = False
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Destination favourite state mismatch", error)
+        self.assertFalse(self.posts)
+
+    def test_existing_checkpoint_can_resume_with_known_favourite_metadata(self):
+        self.add_asset("still.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        (destination,) = self.assets
+        self.data["assets"][0]["is_favorite"] = False
+        self.posts.clear()
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(list(self.assets), [destination])
+        self.assertFalse(self.posts)
+
+    def test_live_photo_does_not_hide_a_reusable_timeline_video(self):
+        motion = self.add_asset("motion.mov")
+        self.add_asset("still.jpg", motion=motion)
+        destination = str(uuid4())
+        self.assets[destination] = {
+            "id": destination,
+            "ownerId": self.owner,
+            "checksum": base64.b64encode(hashlib.sha1(b"motion.mov").digest()).decode(),
+            "isTrashed": False,
+            "visibility": "timeline",
+            "originalFileName": "motion.mov",
+            "livePhotoVideoId": None,
+        }
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Immich hides the motion asset", error)
+        self.assertEqual(self.assets[destination]["visibility"], "timeline")
+        self.assertFalse(self.posts)
+        self.assertFalse(self.state.exists())
+
+    def test_upload_uses_snapshot_capture_time_and_sidecar_modification_time(self):
+        self.add_asset("corrected.jpg")
+        self.data["assets"][0]["file_created_at"] = "2019-05-23T11:22:56+01:00"
+        self.assertEqual(self.apply()[0], 0)
+        (fields,) = self.upload_fields
+        self.assertEqual(fields["fileCreatedAt"], b"2019-05-23T11:22:56+01:00")
+        self.assertEqual(fields["fileModifiedAt"], b"2020-01-01T00:00:00+00:00")

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import sys
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -69,7 +70,7 @@ class AlbumClient(Client):
             raise ValidationError(
                 f"Immich returned HTTP {status}; check album.create and albumAsset.create permissions. Album changes may be partial."
             ) from None
-        except (URLError, OSError, ValueError):
+        except (URLError, OSError, ValueError, HTTPException):
             raise ValidationError(
                 "Connection failed; operation outcome is unknown. Inspect the album before retrying; requests are not automatically retried."
             ) from None
