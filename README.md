@@ -46,8 +46,8 @@ uv run --locked --no-sync mutmut browse
 GitHub Actions runs the standard checks on Python 3.11–3.14 using synthetic data
 and no Immich credentials. Mutation testing runs locally through `make check`
 only.
-CI integrations use the real immich-go binary and synthetic archives; live Immich
-uploads and server metadata jobs still require a trial against a server.
+Run `make test-e2e` separately for the [live Docker recovery test](tests/e2e/README.md).
+It creates its own local accounts and synthetic media.
 
 ## Migration runbook
 

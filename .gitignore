@@ -57,3 +57,6 @@ takeout-report*.txt
 *~
 .DS_Store
 Thumbs.db
+
+# Local proof-of-concept scripts and data
+/poc/
