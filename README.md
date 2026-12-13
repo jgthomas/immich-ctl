@@ -931,6 +931,52 @@ add `--retry-pending-album SOURCE_ID` to retry that creation. Use the source ID
 from the error message. Cross-account album resolution and sharing permissions
 are outside this command's current scope.
 
+## Preview shared album recovery
+
+After completing each individual restore, run the shared preview with both
+Immich servers offline if desired. It reads local files only. Use a TOML file
+such as `recovery.toml` with one section per restored account. Paths are
+relative to the TOML file or absolute. Labels are for display. No keys or
+destination INI files are needed.
+
+```toml
+[accounts.james]
+snapshot = "james/snapshot.json"
+state = "james/restore.sqlite"
+
+[accounts.second]
+snapshot = "second/snapshot.json"
+state = "second/restore.sqlite"
+
+[accounts.third]
+snapshot = "third/snapshot.json"
+state = "third/restore.sqlite"
+```
+
+```bash
+./immich-restore-shared --config recovery.toml
+```
+
+Add `--show-mappings` to list the source and destination asset IDs for each
+contributor. Use the exact snapshot files from the full restores. Each successful full
+`immich-restore --apply` records the destination server and user and a digest
+covering the snapshot, restore identity and final ID mappings. For older state
+files, repeat the original full restore against the same destination with the
+same state file to verify and upgrade it. Subset restores and unfinished runs
+do not provide a completion record.
+
+The preview checks for distinct accounts on a common source and destination,
+compares shared album copies by ID, and resolves contributions through each
+owner's mappings. **Reuse** means the individual restore created the album
+and its sharing still needs configuring. **Create** means a mixed-owner album
+was deferred. A contributing viewer may need temporary editor access.
+Missing accounts, conflicting snapshots, unavailable contributors and invalid
+state result in a nonzero exit. Resolve discrepancies before proceeding.
+
+This command does not write albums, grant permissions or verify the live
+destination. Keep the snapshots and SQLite files private. Their consistency
+checks cannot detect later changes on the server.
+
 ## Create an album and add existing photos
 
 Group specific assets for review or rebuild an album from known asset IDs.

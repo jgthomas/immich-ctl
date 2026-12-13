@@ -160,11 +160,14 @@ def open_state(path: Path, identity: str, legacy_identity: str) -> Iterator[sqli
                 name
                 for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
-            if tables and tables != {"restore_identity", "restore_ids"}:
+            if tables and tables - {"restore_complete"} != {"restore_identity", "restore_ids"}:
                 raise ValueError("Existing SQLite file is not an immich-restore state file.")
             os.fchmod(descriptor, 0o600)
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS restore_complete (server TEXT, owner TEXT, digest TEXT)"
+                )
                 db.execute("CREATE TABLE IF NOT EXISTS restore_identity (id TEXT NOT NULL)")
                 saved = db.execute("SELECT id FROM restore_identity").fetchall()
                 if not saved:
@@ -341,6 +344,17 @@ def restore_albums(
         print(f"Verified album {name!r} ({len(members)} members).")
 
 
+def completion_digest(db: sqlite3.Connection, server: str, owner: str, snapshot: str) -> str:
+    """Bind the exact snapshot, verified destination and final mapping for offline reuse."""
+    ((identity,),) = db.execute("SELECT id FROM restore_identity")
+    digest = hashlib.sha256(json.dumps([identity, server, owner, snapshot]).encode())
+    for row in db.execute(
+        "SELECT kind, source, destination FROM restore_ids ORDER BY kind, source"
+    ):
+        digest.update(json.dumps(row).encode())
+    return digest.hexdigest()
+
+
 def apply_restore(
     plan: "RestorePlan",
     config: Path,
@@ -389,7 +403,15 @@ def apply_restore(
         ) as db:
             saved_albums = mapped_ids(db, "album")
             pending = check_album_recovery(saved_albums, adopt, retry)
+            with db:
+                db.execute("DELETE FROM restore_complete")
             mapping = restore_originals(plan, uploads, client, owner, db)
             restore_albums(plan, client, owner, db, mapping, saved_albums, pending, adopt)
+            if plan.snapshot_digest is not None:
+                digest = completion_digest(db, server, owner, plan.snapshot_digest)
+                with db:
+                    db.execute(
+                        "INSERT INTO restore_complete VALUES (?, ?, ?)", (server, owner, digest)
+                    )
     except (ValidationError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise ValidationError(str(error).replace(key, "[REDACTED]")) from None

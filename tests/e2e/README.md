@@ -79,7 +79,9 @@ requires zero reported uploads and unchanged asset and album IDs.
   are ready for individual creation. Their participant roles still need a later
   sharing pass. Four mixed-owner albums need mappings from multiple accounts.
 
-This scenario ends before shared album reconciliation and permission recovery.
+The test then stops the destination too. The offline shared preview must plan
+four creations, two reuses and one temporary editor role. No shared album
+changes or permission grants are applied.
 Future reconciliation can use each contributor's key to avoid depending on
 partner access or album creation order. Temporary editor access needs explicit
 handling on interruption before using that approach outside the fixture.

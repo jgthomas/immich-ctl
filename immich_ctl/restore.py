@@ -18,6 +18,7 @@ from immich_ctl.restore_apply import Upload, apply_restore, upload_from_backup
 @dataclass
 class RestorePlan:
     account_id: str
+    snapshot_digest: str | None = None
     uploads: dict[str, Upload] = field(default_factory=dict)
     albums: dict[str, tuple[str, list[str]]] = field(default_factory=dict)
     deferred: list[str] = field(default_factory=list)
@@ -131,7 +132,12 @@ def check_originals(
 def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None) -> RestorePlan:
     if not archive.is_dir():
         raise ValueError(f"Archive directory does not exist: {archive}.")
-    data = load_json(snapshot)
+    raw = snapshot.read_bytes()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a snapshot object.")
+    digest = hashlib.sha256(raw).hexdigest() if selection is None else None
+    del raw
     if (
         type(data.get("schema_version")) is not int
         or data["schema_version"] != 1
@@ -175,7 +181,7 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
         if still == motion or motion in motion_ids:
             raise ValueError(f"Invalid Live Photo dependency for {still}.")
 
-    plan = RestorePlan(owner, motion_ids=motion_ids)
+    plan = RestorePlan(owner, snapshot_digest=digest, motion_ids=motion_ids)
     check_originals(archive, assets, wanted, plan)
     available = {
         identity

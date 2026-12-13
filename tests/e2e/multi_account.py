@@ -71,6 +71,31 @@ class MultiAccount(unittest.TestCase):
             first = self.restore_pass(users, exports, "first")
             self.assertEqual(first, self.restore_pass(users, exports, "repeat"))
 
+            dest.compose("stop")
+            config = self.work / "recovery.toml"
+            config.write_text(
+                "".join(
+                    f'[accounts.{name}]\nsnapshot = "{path.relative_to(self.work)}"\nstate = "{name}/restore.sqlite"\n'
+                    for name, (_, path) in exports.items()
+                )
+            )
+            plan = cli(self.work, "immich-restore-shared", "--config", config, "--show-mappings")
+            self.assertEqual(plan.count("  Create as "), 4, plan)
+            self.assertEqual(plan.count("  Reuse "), 2, plan)
+            self.assertEqual(plan.count("temporary editor needed"), 1, plan)
+            resolved = {old: new for rows in first.values() for _, old, new in rows}
+            for _, desc, owner, roles, members in ALBUMS:
+                identity = self.album_ids[desc]
+                self.assertEqual(plan.count(identity), int(bool(roles)), plan)
+                if roles:
+                    section = plan.split(f"({identity})\n")[1].split("\nAlbum ")[0]
+                    action = f"Reuse {resolved[identity]}" if identity in resolved else "Create"
+                    self.assertIn(f"{action} as {owner}", section)
+                    self.assertCountEqual(
+                        [line.strip() for line in section.splitlines() if " -> " in line],
+                        [f"{self.ids[m]} -> {resolved[self.ids[m]]}" for m in members],
+                    )
+
     def restore_pass(self, users, exports, stage):
         for name, user in users.items():
             archive, path = exports[name]

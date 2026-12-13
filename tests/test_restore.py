@@ -362,6 +362,40 @@ class RestoreValidationTest(unittest.TestCase):
         self.assertEqual(plan.originals, {identity: self.archive / "b.jpg"})
         self.assertFalse(plan.problems)
 
+    def test_nested_live_motion_is_invalid(self):
+        motion, _, _ = self.add_asset("end.mov", b"end", visibility="hidden")
+        middle, _, _ = self.add_asset(
+            "middle.mov", b"middle", visibility="hidden", live_photo_video_id=motion
+        )
+        self.add_asset("start.jpg", b"start", live_photo_video_id=middle)
+        with self.assertRaisesRegex(ValueError, "Invalid Live Photo dependency"):
+            self.plan()
+
+    def test_invalid_album_metadata_does_not_hide_later_albums(self):
+        blank = self.add_album(" ", [], self.owner)
+        invalid = self.add_album("Bad", [], self.owner)
+        self.data["albums"][-1]["description"] = 1
+        valid = self.add_album("Good", [], self.owner)
+        plan = self.plan()
+        self.assertIn(valid, plan.albums)
+        self.assertEqual(
+            plan.problems,
+            [f"Invalid album name for {blank}.", f"Invalid album description for {invalid}."],
+        )
+
+    def test_selection_counts_only_relevant_stacks_and_covers(self):
+        first, _, _ = self.add_asset("a.jpg", b"a")
+        second, _, _ = self.add_asset("b.jpg", b"b")
+        third, _, _ = self.add_asset("c.jpg", b"c")
+        fourth, _, _ = self.add_asset("d.jpg", b"d")
+        for member in (first, second):
+            self.add_album("With cover", [member], self.owner)
+            self.data["albums"][-1]["cover_asset_id"] = member
+        self.data["stacks"] = [{"asset_ids": [first, second]}, {"asset_ids": [third, fourth]}]
+        self.assertIn("Saved album covers deferred: 2.", self.plan().deferred)
+        self.assertIn("Saved asset stacks deferred: 1.", self.plan({first}).deferred)
+        self.assertIn("Saved asset stacks deferred: 2.", self.plan({first, third}).deferred)
+
     def test_preview_reports_saved_covers_and_stacks_as_deferred(self):
         first, _, _ = self.add_asset("a.jpg", b"first")
         second, _, _ = self.add_asset("b.jpg", b"second")

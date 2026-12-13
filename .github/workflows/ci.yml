@@ -65,6 +65,7 @@ jobs:
           uv run --locked immich-album --help
           uv run --locked immich-snapshot --help
           uv run --locked immich-restore --help
+          uv run --locked immich-restore-shared --help
 
   immich-go-integration:
     name: immich-go 0.32.0 integrations

@@ -10,10 +10,39 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from immich_ctl.restore import main
+from immich_ctl.restore_apply import RestoreClient, Upload
+from immich_ctl.restore_shared import read_account
+
+
+class UploadStreamTest(unittest.TestCase):
+    def test_upload_stream_ends_after_complete_multipart_body(self):
+        content = b"a" * (1024 * 1024) + b"last bytes"
+        client = RestoreClient("https://destination.example/api", "dummy", 120)
+        destination = str(uuid4())
+
+        def inspect(request, timeout):
+            # Bound consumption so a broken EOF sentinel cannot hang this test.
+            parts = list(islice(request.data, 10))
+            self.assertLess(len(parts), 10)
+            body = b"".join(parts)
+            self.assertEqual(len(body), int(request.get_header("Content-length")))
+            boundary = request.get_header("Content-type").split("boundary=")[1].encode()
+            self.assertTrue(body.endswith(content + b"\r\n--" + boundary + b"--\r\n"))
+            response = io.BytesIO(json.dumps({"id": destination}).encode())
+            response.status = 201
+            return response
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(client.opener, "open", inspect):
+            path = Path(folder) / "video.mov"
+            path.write_bytes(content)
+            upload = Upload(path, hashlib.sha1(content).hexdigest(), {"filename": path.name})
+            self.assertEqual(client.upload(upload, None), destination)
 
 
 class RestoreApplyTest(unittest.TestCase):
@@ -176,9 +205,8 @@ class RestoreApplyTest(unittest.TestCase):
         )
         thread.start()
         self.addCleanup(server.shutdown)
-        self.config.write_text(
-            f"[immich]\nserver = http://127.0.0.1:{server.server_port}\napi_key = test-token\n"
-        )
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        self.config.write_text(f"[immich]\nserver = {self.url}\napi_key = test-token\n")
         self.data = {
             "schema_version": 1,
             "account_id": self.source,
@@ -247,6 +275,81 @@ class RestoreApplyTest(unittest.TestCase):
                 ]
             )
         return code, out.getvalue(), err.getvalue()
+
+    def test_full_restore_records_verified_destination_and_upgrades_old_state(self):
+        self.data["server"] = "https://source.example/api"
+        source = self.add_asset("photo.jpg")
+        album = self.add_album("Example", [source])
+        self.assertEqual(self.apply()[0], 0)
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("DROP TABLE restore_complete")
+        with self.assertRaisesRegex(ValueError, "completed full restore"):
+            read_account("A", self.snapshot, self.state)
+        self.posts.clear()
+        self.assertEqual(self.apply()[0], 0)
+        self.assertFalse(self.posts)
+        user = read_account("A", self.snapshot, self.state)
+        self.assertEqual(user.destination, self.owner)
+        self.assertEqual(user.assets, {source: next(iter(self.assets))})
+        self.assertEqual(user.albums, {album: next(iter(self.albums))})
+        self.assets.clear()
+        self.assertEqual(self.apply()[0], 1)
+        with self.assertRaisesRegex(ValueError, "completed full restore"):
+            read_account("A", self.snapshot, self.state)
+
+    def test_resume_accepts_v1_identity_regardless_of_album_order(self):
+        first = self.add_album("First", [])
+        second = self.add_album("Second", [])
+        server = self.url + "/api"
+        # Reproduce a pre-completion-record v1 checkpoint from its persisted format.
+        document = [
+            1,
+            server,
+            self.owner,
+            self.source,
+            {},
+            {},
+            {first: ["First", []], second: ["Second", []]},
+            {first: "test description", second: "test description"},
+        ]
+        digest = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("CREATE TABLE restore_identity (id TEXT NOT NULL)")
+            db.execute("INSERT INTO restore_identity VALUES (?)", (digest,))
+            db.execute(
+                "CREATE TABLE restore_ids (kind TEXT, source TEXT, destination TEXT, PRIMARY KEY(kind,source))"
+            )
+        self.assertEqual(self.apply()[0], 0)
+        self.data["albums"].reverse()
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(len(self.albums), 2)
+
+    def test_apply_sets_a_bounded_client_timeout(self):
+        with patch("immich_ctl.restore_apply.RestoreClient", wraps=RestoreClient) as client:
+            self.assertEqual(self.apply()[0], 0)
+        self.assertGreater(client.call_args.args[2], 0)
+        self.assertLessEqual(client.call_args.args[2], 120)
+
+    def test_restore_state_binds_known_favourites_and_upload_timestamps(self):
+        self.add_asset("still.jpg")
+        row = self.data["assets"][0]
+        row["is_favorite"] = True
+        self.assertEqual(self.apply()[0], 0)
+        for key, value in [("is_favorite", False), ("file_created_at", "2022-03-04T05:06:07Z")]:
+            with self.subTest(key=key):
+                row[key] = value
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn("different plan or destination", error)
+                row["is_favorite"] = True
+
+    def test_subset_does_not_mark_restore_complete(self):
+        self.data["server"] = "https://source.example/api"
+        selection = self.root / "one.txt"
+        selection.write_text(self.add_asset("only.jpg"))
+        self.assertEqual(self.apply("--asset-ids-file", str(selection))[0], 0)
+        with self.assertRaisesRegex(ValueError, "completed full restore"):
+            read_account("A", self.snapshot, self.state)
 
     def test_restore_resumes_lost_upload_and_reuses_ids_with_duplicate_album_names(self):
         motion = self.add_asset(
