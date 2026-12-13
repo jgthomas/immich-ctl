@@ -1,6 +1,6 @@
-# Live single-account recovery test
+# Live Immich tests
 
-Run `make test-e2e` or `make test-e2e-single` from the repository root.
+Run `make test-e2e` from the repository root for both scenarios.
 The suite runs separately from normal discovery, CI and mutation testing.
 
 Use Python 3.11+, FFmpeg, Docker with Compose v2 or newer and stock
@@ -10,7 +10,7 @@ uses Immich v3.4.2 without machine learning, random loopback ports and private
 temporary credentials. It uses the default local Docker socket and runs the
 repository CLIs directly. No account setup or production configuration is needed.
 
-## What gets checked
+## Single-account recovery (`make test-e2e-single`)
 
 1. Create a synthetic ten-file library with a linked MOV and still, two distinct
    photos named alike, hidden and archived assets, and loose media. Create two
@@ -31,11 +31,62 @@ repository CLIs directly. No account setup or production configuration is needed
    membership via a new destination snapshot and a direct API query.
 
 The synthetic Live Photo exercises Immich's link handling. Camera-specific
-metadata, shared libraries and interrupted writes are outside this suite.
+metadata and interrupted writes are outside this scenario.
+
+## Independent three-account recovery (`make test-e2e-multi`)
+
+One disposable source hosts admin A, normal user B and normal user C. A and B
+enable mutual partner sharing during the test. C only shares through albums.
+All three own the same first JPEG independently, plus different images with
+matching filenames. Nine albums include private, shared, empty, duplicate-name
+and mixed-owner examples. Holiday contains one asset from each account.
+
+The test runs the stock archiver separately with each account's key and default
+sharing settings. It compares every file and sidecar against its owner's fixture.
+It checks snapshot membership, ownership and roles from each user's perspective,
+then stops the source and checks each offline restore plan by album ID.
+
+| Account | Owned originals | Other owners' assets in snapshot | Visible albums | Ready owned albums | Deferred owned albums |
+|---|---:|---:|---:|---:|---:|
+| A | 10 | 4 | 6 | 2 | 2 |
+| B | 8 | 4 | 5 | 1 | 2 |
+| C | 6 | 4 | 6 | 2 | 0 |
+
+With the source still stopped, the test creates three accounts on a fresh
+destination without partner sharing. It applies each restore sequentially
+using a separate SQLite file. After all three restores it downloads each
+original, checks its bytes and owner, and requires 24 distinct destination
+asset IDs. It verifies the five ready albums and their exact memberships.
+All five must remain private at this stage, including the previously shared
+empty album and collection. The four mixed-owner albums must be absent.
+
+The test compares the SQLite mappings to the source fixture and destination
+inventories. It repeats all three restores using the same state files and
+requires zero reported uploads and unchanged asset and album IDs.
+
+### Observed sharing behaviour on Immich v3.4.2
+
+- Before partner sharing, A cannot add B's private image to Family even as
+  administrator and album owner. After mutual partner sharing the same call
+  succeeds. A can also reuse C's image once visible through Holiday.
+- Inspect each result from `PUT /albums/{id}/assets`. A successful HTTP request
+  can return `no_permission` or `duplicate` for an individual asset.
+- C cannot contribute as a viewer (HTTP 400). B changes C to editor with
+  `PUT /albums/{id}/user/{userId}`. C adds its own image and B changes C back
+  to viewer. The image stays in Holiday. C can contribute as an editor without
+  partner sharing.
+- Shared albums containing only the owner's originals and shared empty albums
+  are ready for individual creation. Their participant roles still need a later
+  sharing pass. Four mixed-owner albums need mappings from multiple accounts.
+
+This scenario ends before shared album reconciliation and permission recovery.
+Future reconciliation can use each contributor's key to avoid depending on
+partner access or album creation order. Temporary editor access needs explicit
+handling on interruption before using that approach outside the fixture.
 
 ## Debugging
 
-By default the test removes both Compose projects, their volumes and the private
+By default the test removes the test's Compose projects, their volumes and the private
 temporary directory on success or failure. To keep a failed run for inspection:
 
 ```sh

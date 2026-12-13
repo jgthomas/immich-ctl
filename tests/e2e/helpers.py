@@ -3,9 +3,12 @@
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -32,41 +35,15 @@ def wait_for(check, label):
         time.sleep(1)
 
 
-class Server:
-    def __init__(self, work, role):
+class Account:
+    def __init__(self, work, name, port):
         self.work = work
-        self.role = role
-        self.project = f"immich-e2e-{role}-{secrets.token_hex(6)}"
-        self.config = work / f"{role}.ini"
-        self.env = work / f"{role}.env"
-        self.env.write_text(f"DB_PASSWORD={secrets.token_hex(24)}\n")
+        self.config = work / f"{name}.ini"
+        self.port = port
+        self.url = f"http://127.0.0.1:{port}"
         self.key = None
 
-    def compose(self, *args):
-        return run(
-            self.work,
-            "docker",
-            "compose",
-            "-p",
-            self.project,
-            "-f",
-            self.work / "docker-compose.yml",
-            "--env-file",
-            self.env,
-            *args,
-        )
-
-    def start(self):
-        print(f"Starting {self.project}", flush=True)
-        self.compose("up", "-d", "--wait", "--wait-timeout", "150")
-        address = self.compose("port", "immich-server", "2283").strip()
-        host, port = address.split(":")
-        if host != "127.0.0.1":
-            raise RuntimeError("Expected loopback port")
-        self.port = int(port)
-        self.url = f"http://127.0.0.1:{self.port}"
-        user = dict(email="test@example.org", password=secrets.token_hex(18))
-        self.api("auth/admin-sign-up", dict(**user, name="Trial"))
+    def login(self, user):
         token = self.api("auth/login", user)["accessToken"]
         self.key = self.api("api-keys", dict(name="trial", permissions=["all"]), token=token)[
             "secret"
@@ -103,9 +80,85 @@ class Server:
         finally:
             conn.close()
 
+    def archive(self, folder):
+        run(
+            self.work,
+            "immich-archiver",
+            "--dir",
+            folder,
+            extra={"IMMICH_URL": self.url, "IMMICH_API_KEY": self.key},
+        )
+
     def snapshot(self, label):
         folder = self.work / label
         folder.mkdir()
         cli(self.work, "immich-snapshot", "--config", self.config, "--output-dir", folder)
         (path,) = folder.glob("*.json")
         return path, json.loads(path.read_text())
+
+
+class Server(Account):
+    def __init__(self, work, role):
+        self.work = work
+        self.role = role
+        self.project = f"immich-e2e-{role}-{secrets.token_hex(6)}"
+        self.env = work / f"{role}.env"
+        self.env.write_text(f"DB_PASSWORD={secrets.token_hex(24)}\n")
+
+    def compose(self, *args):
+        return run(
+            self.work,
+            "docker",
+            "compose",
+            "-p",
+            self.project,
+            "-f",
+            self.work / "docker-compose.yml",
+            "--env-file",
+            self.env,
+            *args,
+        )
+
+    def start(self):
+        print(f"Starting {self.project}", flush=True)
+        self.compose("up", "-d", "--wait", "--wait-timeout", "150")
+        address = self.compose("port", "immich-server", "2283").strip()
+        host, port = address.split(":")
+        if host != "127.0.0.1":
+            raise RuntimeError("Expected loopback port")
+        super().__init__(self.work, self.role, int(port))
+        user = dict(email="test@example.org", password=secrets.token_hex(18))
+        self.api("auth/admin-sign-up", dict(**user, name="Trial"))
+        self.login(user)
+
+    def add_user(self, name):
+        user = dict(email=f"{name}@example.org", password=secrets.token_hex(18))
+        self.api("admin/users", dict(**user, name=name, shouldChangePassword=False))
+        account = Account(self.work, name, self.port)
+        account.login(user)
+        return account
+
+
+@contextmanager
+def trial():
+    for tool in ("docker", "ffmpeg", "immich-archiver"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"Missing {tool}")
+    with ExitStack() as cleanup:
+        work = Path(tempfile.mkdtemp(prefix="immich-e2e-"))
+        cleanup.callback(shutil.rmtree, work)
+        shutil.copy(Path(__file__).with_name("docker-compose.yml"), work)
+
+        def start(role):
+            server = Server(work, role)
+            cleanup.callback(server.compose, "down", "-v")
+            server.start()
+            return server
+
+        try:
+            yield work, start
+        except BaseException:
+            if os.environ.get("KEEP_FAILED") == "1":
+                cleanup.pop_all()
+                print(f"Retained failed test in {work}", flush=True)
+            raise

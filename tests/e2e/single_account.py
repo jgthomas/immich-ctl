@@ -2,14 +2,9 @@
 
 import hashlib
 import json
-import os
-import shutil
-import tempfile
 import unittest
-from contextlib import ExitStack
-from pathlib import Path
 
-from helpers import Server, cli, run, wait_for
+from helpers import cli, run, trial, wait_for
 
 ORIGINAL = "2020-01-02T12:00:00.000Z"
 MODIFIED = "2021-05-06T07:08:09.000Z"
@@ -35,16 +30,8 @@ ALBUMS = [
 
 class SingleAccount(unittest.TestCase):
     def test_offline_recovery(self):
-        for tool in ("docker", "ffmpeg", "immich-archiver"):
-            self.assertIsNotNone(shutil.which(tool), f"Missing {tool}")
-        self.work = Path(tempfile.mkdtemp(prefix="immich-e2e-"))
-        shutil.copy(Path(__file__).with_name("docker-compose.yml"), self.work)
-        cleanup = ExitStack()
-        cleanup.callback(shutil.rmtree, self.work)
-        try:
-            source = Server(self.work, "source")
-            cleanup.callback(source.compose, "down", "-v")
-            source.start()
+        with trial() as (self.work, start):
+            source = start("source")
             self.seed(source)
             self.export(source)
             source.compose("stop")
@@ -52,21 +39,12 @@ class SingleAccount(unittest.TestCase):
             preview = self.restore()
             self.assertIn("Saved album covers deferred: 2", preview)
             self.assertIn("Saved asset stacks deferred: 1", preview)
-            dest = Server(self.work, "destination")
-            cleanup.callback(dest.compose, "down", "-v")
-            dest.start()
+            dest = start("destination")
             self.assertNotEqual(source.owner, dest.owner)
             self.assertIn("(10 uploaded)", self.restore(dest))
             before = self.verify(dest, "first")
             self.assertIn("(0 uploaded)", self.restore(dest))
             self.assertEqual(before, self.verify(dest, "repeat"))
-        except BaseException:
-            if os.environ.get("KEEP_FAILED") == "1":
-                cleanup.pop_all()
-                print(f"Retained failed test in {self.work}", flush=True)
-            raise
-        finally:
-            cleanup.close()
 
     def seed(self, source):
         self.files = []
@@ -126,13 +104,7 @@ class SingleAccount(unittest.TestCase):
 
     def export(self, source):
         self.archive = self.work / "archive"
-        run(
-            self.work,
-            "immich-archiver",
-            "--dir",
-            self.archive,
-            extra={"IMMICH_URL": source.url, "IMMICH_API_KEY": source.key},
-        )
+        source.archive(self.archive)
         sidecars = {
             a["id"]: a for a in (json.loads(p.read_text()) for p in self.archive.rglob("*.json"))
         }
