@@ -142,7 +142,7 @@ class SharedTests(unittest.TestCase):
         self.config.write_text(original.split("[accounts.B]")[0])
         self.assertIn("at least two", self.preview())
         self.config.write_text(original + 'unexpected="bad"')
-        self.assertIn("snapshot and state paths only", self.preview())
+        self.assertIn("snapshot and state paths", self.preview())
         self.config.write_text(original)
         for origin in ["", 1]:
             self.write(1, origin=origin)
@@ -255,6 +255,13 @@ class SharedTests(unittest.TestCase):
         self.write(0, assets=[dict(self.assets[0], owner_id=self.a.upper()), self.assets[1]])
         self.preview(0)
 
+    def test_distinct_assets_have_independent_checksums(self):
+        for asset, letter in zip(self.assets, "ab", strict=True):
+            asset.update(checksum_kind="content", checksum=letter * 40)
+        self.write(0)
+        self.write(1)
+        self.preview(0)
+
     def test_shared_content_checksums(self):
         original = dict(self.assets[0], checksum_kind="content", checksum="a" * 40)
         self.write(0, assets=[original, self.assets[1]])
@@ -314,6 +321,82 @@ class SharedTests(unittest.TestCase):
         ]:
             self.write(0, albums=[dict(self.albums[0], **changes)])
             self.preview()
+
+    def test_cli_apply_requires_separate_progress_and_explicit_options(self):
+        args = ["--config", str(self.config)]
+        for flags in [
+            ["--apply"],
+            ["--state", "out.db"],
+            ["--allow-temporary-editor"],
+            ["--confirm-viewer", self.saved, self.b],
+            ["--retry-pending-album", self.empty],
+            ["--adopt-album", self.saved],
+        ]:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args + flags)
+        with (
+            patch("immich_ctl.restore_shared.apply_shared") as apply,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            for path in [self.config, self.root / "A.db", self.root / "B.json"]:
+                self.assertEqual(main(args + ["--apply", "--state", str(path)]), 1)
+            self.assertEqual(main(args), 0)
+            apply.assert_not_called()
+
+    def test_apply_resolves_destinations_and_skips_blocked_plans(self):
+        self.config.write_text(
+            self.config.read_text().replace(
+                'snapshot="A.json"', 'snapshot="A.json"\ndestination="account.ini"'
+            )
+        )
+        state = self.root / "shared.sqlite"
+        args = [
+            "--config",
+            str(self.config),
+            "--apply",
+            "--state",
+            str(state),
+            "--allow-temporary-editor",
+            "--adopt-album",
+            self.saved,
+        ]
+        with (
+            patch("immich_ctl.restore_shared.apply_shared") as apply,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(args), 0)
+            users, plan, *params = apply.call_args.args
+            self.assertEqual(users[self.a].config, self.root / "account.ini")
+            self.assertEqual(params, [state, True, self.saved, None])
+            self.assertEqual(len(users[self.a].digest), 64)
+            self.assertNotEqual(users[self.a].digest, users[self.b].digest)
+            self.assertEqual(plan[self.mixed].album.owner, self.a)
+            self.assertEqual(plan[self.empty].existing, self.saved)
+            self.assertEqual(plan[self.mixed].contributions[self.b], [(self.y, self.target[1])])
+            self.assertEqual(main(args[:-2] + ["--retry-pending-album", self.mixed]), 0)
+            self.assertEqual(apply.call_args.args[-2:], (None, self.mixed))
+            self.assertEqual(main(args[:-2] + ["--confirm-viewer", self.saved, self.b]), 0)
+            self.assertEqual(apply.call_args.kwargs["confirm_viewer"], [self.saved, self.b])
+            self.write(1, albums=[])
+            self.assertEqual(main(args), 1)
+            self.assertEqual(apply.call_count, 3)
+
+    def test_selection_skips_nonparticipant_without_changing_roles(self):
+        external = uid()
+        self.assets.append(dict(id=external, owner_id=uid(), is_trashed=False))
+        self.albums[0]["asset_ids"].append(external)
+        self.write(0)
+        self.write(1)
+        self.assertIn("non-participant", self.preview())
+        args = ["--config", str(self.config), "--album-id"]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(args + [self.empty]), 0)
+        self.assertIn(self.empty, output.getvalue())
+        self.assertNotIn(self.mixed, output.getvalue())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(args + [self.mixed]), 1)
+            self.assertEqual(main(args + [uid()]), 1)
 
     def test_invalid_config(self):
         for value in ["", "[accounts]", "accounts=2", "[accounts.a]\n[accounts.b]", "[accounts"]:

@@ -931,26 +931,29 @@ add `--retry-pending-album SOURCE_ID` to retry that creation. Use the source ID
 from the error message. Cross-account album resolution and sharing permissions
 are outside this command's current scope.
 
-## Preview shared album recovery
+## Preview or apply shared album recovery
 
 After completing each individual restore, run the shared preview with both
 Immich servers offline if desired. It reads local files only. Use a TOML file
 such as `recovery.toml` with one section per restored account. Paths are
-relative to the TOML file or absolute. Labels are for display. No keys or
-destination INI files are needed.
+relative to the TOML file or absolute. Labels are for display. Preview requires
+no keys and can omit the destination entries.
 
 ```toml
-[accounts.james]
-snapshot = "james/snapshot.json"
-state = "james/restore.sqlite"
+[accounts.first]
+snapshot = "first/snapshot.json"
+state = "first/restore.sqlite"
+destination = "first/destination.ini"
 
 [accounts.second]
 snapshot = "second/snapshot.json"
 state = "second/restore.sqlite"
+destination = "second/destination.ini"
 
 [accounts.third]
 snapshot = "third/snapshot.json"
 state = "third/restore.sqlite"
+destination = "third/destination.ini"
 ```
 
 ```bash
@@ -973,9 +976,63 @@ was deferred. A contributing viewer may need temporary editor access.
 Missing accounts, conflicting snapshots, unavailable contributors and invalid
 state result in a nonzero exit. Resolve discrepancies before proceeding.
 
-This command does not write albums, grant permissions or verify the live
-destination. Keep the snapshots and SQLite files private. Their consistency
-checks cannot detect later changes on the server.
+Use `--album-id SOURCE_ID` in both preview and apply to select a shared album.
+Repeat the option for multiple albums. For example, a source album can contain
+a partner's photo even though the partner has no album role. Restore cannot
+reproduce that contribution without changing access, so it blocks that album.
+Select the other albums explicitly to proceed. All three account states and
+snapshot consistency checks still apply. Reuse the same shared state for later
+selections.
+
+The default preview shows the plan from the individual restores, even after
+shared recovery. It ignores the optional `destination` paths. To apply, supply
+each account's destination INI as above and a new private state path separate
+from the three individual state files. The source server can stay offline.
+
+```bash
+./immich-restore-shared --config recovery.toml --apply --state shared.sqlite
+```
+
+Apply checks the destination identities, originals used by shared albums and
+existing albums before sharing. Each contributor adds their own photos and
+videos. The command verifies exact membership and participant roles, leaving
+private albums and partner sharing alone. Run against a quiet destination.
+Concurrent edits can cause conflicts or expose changes to invited participants.
+
+**Temporary editor access.** If preview identifies a contributing viewer,
+review the affected albums before adding `--allow-temporary-editor` to the
+apply command. This briefly grants that person editing rights to the album.
+The command records the grant before attempting it and restores viewer access
+even if adding assets fails. A crash or network failure can leave editor access
+in place. Check permissions immediately and resume with the same state file.
+On resume, the command checks for pending demotions before loading individual
+restore states or other participants' credentials. To repair only the pending
+grant with the album owner's destination INI, run
+
+```bash
+./immich-restore-shared --apply --state shared.sqlite --recover-viewer first/destination.ini
+```
+
+This verifies the saved server, owner identity and album ownership. Older
+grants without saved owner details require normal resume with the original
+configuration and individual states. A promotion denied with HTTP 401 or 403
+reports the denial and can be retried after correcting permissions.
+
+If a promotion timed out, a viewer status alone cannot rule out a delayed
+promotion. The command keeps the recovery record and stops. If editor access
+appears, rerun normally to demote the user. Only after confirming the request
+has finished and the user is a viewer, run the same apply command with
+`--confirm-viewer ALBUM_ID USER_ID` using the destination IDs from the error.
+This verifies the role and resolves only the pending grant. Resume without
+that option. Album writes also require Immich to explicitly report no public
+link. A missing or unknown link status blocks sharing.
+
+Repeat the same command with the same shared state to resume or verify.
+If creation has an unknown outcome, inspect the destination first. Use
+`--adopt-album DESTINATION_ID` for the confirmed new empty private album, or
+`--retry-pending-album SOURCE_ID` only after confirming creation failed.
+Keep all state files and snapshots private. Completed albums with changed
+participants or membership require investigation before continuing.
 
 ## Create an album and add existing photos
 

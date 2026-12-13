@@ -1,4 +1,4 @@
-"""Offline shared album reconciliation from completed individual restores."""
+"""Preview or apply shared album reconciliation from completed individual restores."""
 
 import argparse
 import fcntl
@@ -9,12 +9,16 @@ import sys
 import tomllib
 from contextlib import closing
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 from immich_ctl.album import asset_id
+from immich_ctl.config import ConfigError
+from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore import by_id
 from immich_ctl.restore_apply import completion_digest, mapped_ids
+from immich_ctl.restore_shared_apply import apply_shared, recover_pending
 
 
 @dataclass
@@ -28,6 +32,8 @@ class Account:
     albums: dict[str, str]
     inventory: dict[str, dict[str, Any]]
     snapshots: dict[str, dict[str, Any]]
+    digest: str
+    config: Path | None = None
 
 
 @dataclass
@@ -82,22 +88,29 @@ def read_account(label: str, snapshot: Path, state: Path) -> Account:
         albums,
         inventory,
         by_id(data["albums"]),
+        digest,
     )
 
 
-def accounts(config: Path) -> dict[str, Account]:
+def accounts(config: Path, shared_state: Path | None = None) -> dict[str, Account]:
     with config.open("rb") as stream:
         entries = tomllib.load(stream)["accounts"]
     if not isinstance(entries, dict) or len(entries) < 2:
         raise ValueError("Supply at least two restored accounts.")
     result: dict[str, Account] = {}
     for label, entry in entries.items():
-        if not isinstance(entry, dict) or set(entry) != {"snapshot", "state"}:
-            raise ValueError(f"{label}: expected snapshot and state paths only.")
-        try:
-            user = read_account(
-                label, config.parent / entry["snapshot"], config.parent / entry["state"]
+        if not isinstance(entry, dict) or set(entry) - {"destination"} != {"snapshot", "state"}:
+            raise ValueError(
+                f"{label}: expected snapshot and state paths, plus optional destination."
             )
+        try:
+            paths = {key: config.parent / value for key, value in entry.items()}
+            if shared_state and shared_state.resolve() in {
+                p.resolve() for p in [config, *paths.values()]
+            }:
+                raise ValueError("Shared state must be separate from all inputs.")
+            user = read_account(label, paths["snapshot"], paths["state"])
+            user.config = paths.get("destination")
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             raise ValueError(f"{label}: {error}") from error
         result[user.source] = user
@@ -137,7 +150,17 @@ def album_record(row: dict[str, Any]) -> Album:
     return Album(title, description, owner, roles, {asset_id(i) for i in row["asset_ids"]})
 
 
-def preview(users: dict[str, Account], show_mappings: bool) -> int:
+@dataclass
+class PlannedAlbum:
+    album: Album
+    existing: str | None
+    contributions: dict[str, list[tuple[str, str]]]
+
+
+def preview(
+    users: dict[str, Account], show_mappings: bool, selection: set[str] | None = None
+) -> dict[str, PlannedAlbum] | None:
+    plan: dict[str, PlannedAlbum] = {}
     records: dict[str, Album] = {}
     owners: dict[str, str] = {}
     trash: dict[str, bool] = {}
@@ -162,12 +185,16 @@ def preview(users: dict[str, Account], show_mappings: bool) -> int:
                 raise ValueError(f"Conflicting snapshots for album {identity}.")
 
     blocked = created = reused = 0
+    selected = set()
     for identity, album in sorted(records.items()):
         owner = users.get(album.owner)
         foreign = {m for m in album.members if owners.get(m) != album.owner}
         if len(album.roles) == 1 and not foreign:
             continue
-        print(f"Album {album.title!r} ({identity})")
+        include = selection is None or identity in selection
+        if include:
+            selected.add(identity)
+            print(f"Album {album.title!r} ({identity})")
         problems = []
         for participant in sorted(album.roles):
             if participant not in users:
@@ -189,10 +216,15 @@ def preview(users: dict[str, Account], show_mappings: bool) -> int:
         if owner and not problems and bool(existing) == bool(foreign):
             problems.append("unexpected individual album mapping")
         if problems:
+            if not include:
+                continue
             blocked += 1
             print("  Blocked: " + ", ".join(problems))
             continue
         assert owner is not None
+        plan[identity] = PlannedAlbum(album, existing, contributions)
+        if not include:
+            continue
         if existing:
             reused += 1
             action = f"Reuse {existing}"
@@ -208,23 +240,103 @@ def preview(users: dict[str, Account], show_mappings: bool) -> int:
             if show_mappings:
                 for source, destination in pairs:
                     print(f"    {source} -> {destination}")
+    if selection is not None and selection != selected:
+        raise ValueError(
+            "Unknown or private source album: " + ", ".join(sorted(selection - selected))
+        )
     print(f"Shared albums: {created} to create, {reused} to reuse, {blocked} blocked.")
-    return int(blocked > 0)
+    return None if blocked else plan
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--config", type=Path, help="Recovery TOML with snapshot and state paths")
+    inputs.add_argument(
+        "--recover-viewer",
+        type=Path,
+        metavar="OWNER_INI",
+        help="Only repair pending temporary access using the album owner's credentials",
+    )
     parser.add_argument(
-        "--config", required=True, type=Path, help="Recovery TOML with snapshot and state paths"
+        "--album-id",
+        action="append",
+        type=asset_id,
+        help="Limit to a source shared album UUID (repeatable)",
     )
     parser.add_argument(
         "--show-mappings",
         action="store_true",
         help="List source and destination asset IDs by contributor",
     )
+    parser.add_argument("--apply", action="store_true", help="Reconcile albums on the destination")
+    parser.add_argument("--state", type=Path, help="Separate shared SQLite progress file")
+    parser.add_argument(
+        "--allow-temporary-editor",
+        action="store_true",
+        help="Permit contributing viewers to add their own assets",
+    )
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument("--adopt-album", metavar="DESTINATION_ID")
+    recovery.add_argument("--retry-pending-album", metavar="SOURCE_ID")
+    recovery.add_argument(
+        "--confirm-viewer",
+        nargs=2,
+        metavar=("ALBUM_ID", "USER_ID"),
+        help="Resolve only this pending grant after confirming the promotion has settled",
+    )
     args = parser.parse_args(argv)
+    if args.apply != bool(args.state) or (
+        not args.apply
+        and (
+            args.allow_temporary_editor
+            or args.adopt_album
+            or args.retry_pending_album
+            or args.confirm_viewer
+        )
+    ):
+        parser.error("--apply and --state are required together for all write options")
+    if args.recover_viewer and (
+        not args.apply
+        or args.album_id
+        or args.allow_temporary_editor
+        or args.adopt_album
+        or args.retry_pending_album
+    ):
+        parser.error(
+            "--recover-viewer requires --apply --state and cannot be combined with album operations"
+        )
     try:
-        return preview(accounts(args.config.expanduser()), args.show_mappings)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
-        print(f"Cannot preview shared restore: {error}", file=sys.stderr)
+        state = args.state.expanduser().absolute() if args.state else None
+        if state and recover_pending(state, args.config, args.recover_viewer, args.confirm_viewer):
+            if args.confirm_viewer or args.recover_viewer:
+                return 0
+        users = accounts(args.config.expanduser(), state)
+        selection = set(args.album_id) if args.album_id else None
+        plan = preview(users, args.show_mappings, selection)
+        if plan is None:
+            return 1
+        if state is not None:
+            apply_shared(
+                users,
+                plan,
+                state,
+                args.allow_temporary_editor,
+                args.adopt_album,
+                args.retry_pending_album,
+                confirm_viewer=args.confirm_viewer,
+                selection=selection,
+            )
+        return 0
+    except (
+        ValueError,
+        OSError,
+        HTTPException,
+        KeyError,
+        TypeError,
+        AttributeError,
+        ConfigError,
+        ValidationError,
+    ) as error:
+        print(f"Shared restore failed: {error}", file=sys.stderr)
         return 1

@@ -41,6 +41,10 @@ def collect_ids(values: list[str], files: list[Path]) -> list[str]:
     return list(dict.fromkeys(asset_id(value) for value in values))
 
 
+class PermissionRejected(ValidationError):
+    """The server explicitly denied this write."""
+
+
 class AlbumClient(Client):
     def request(self, method: str, path: str, body: dict[str, Any]) -> Any:
         if method not in {"POST", "PUT"}:
@@ -57,6 +61,8 @@ class AlbumClient(Client):
         )
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
+                if response.status == 204 and method == "PUT" and "/user/" in path:
+                    return None
                 if response.status not in {200, 201}:
                     raise ValidationError(
                         "Unexpected album response status; inspect the album before retrying."
@@ -65,10 +71,14 @@ class AlbumClient(Client):
         except HTTPError as error:
             status = error.code
             error.close()
+            if status in (401, 403):
+                raise PermissionRejected(
+                    f"Immich denied the album operation (HTTP {status})."
+                ) from None
             if 300 <= status < 400:
                 raise ValidationError("Redirect refused; configure the final Immich URL.") from None
             raise ValidationError(
-                f"Immich returned HTTP {status}; check album.create and albumAsset.create permissions. Album changes may be partial."
+                f"Immich returned HTTP {status}; check the requested operation and permissions. Album changes may be partial."
             ) from None
         except (URLError, OSError, ValueError, HTTPException):
             raise ValidationError(

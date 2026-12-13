@@ -71,14 +71,53 @@ class MultiAccount(unittest.TestCase):
             first = self.restore_pass(users, exports, "first")
             self.assertEqual(first, self.restore_pass(users, exports, "repeat"))
 
-            dest.compose("stop")
             config = self.work / "recovery.toml"
             config.write_text(
                 "".join(
-                    f'[accounts.{name}]\nsnapshot = "{path.relative_to(self.work)}"\nstate = "{name}/restore.sqlite"\n'
+                    f'[accounts.{name}]\nsnapshot = "{path.relative_to(self.work)}"\nstate = "{name}/restore.sqlite"\ndestination = "{users[name].config.name}"\n'
                     for name, (_, path) in exports.items()
                 )
             )
+            resolved = {old: new for rows in first.values() for _, old, new in rows}
+            # A selected run must leave all other deferred albums uncreated and private
+            # albums unshared. A later full run can reuse the same shared state.
+            partial = cli(
+                self.work,
+                "immich-restore-shared",
+                "--config",
+                config,
+                "--apply",
+                "--state",
+                self.work / "shared.sqlite",
+                "--album-id",
+                self.album_ids["family"],
+                "--album-id",
+                self.album_ids["empty"],
+            )
+            self.assertEqual(partial.count("Verified shared album"), 2, partial)
+            for label, user in users.items():
+                visible = {a["description"] for a in user.api("albums")}
+                expected = {"private-" + label.lower(), "empty"}
+                expected.add("collection" if label == "C" else "family")
+                self.assertEqual(visible, expected)
+            previous = None
+            for stage in ("shared", "resumed"):
+                output = cli(
+                    self.work,
+                    "immich-restore-shared",
+                    "--config",
+                    config,
+                    "--apply",
+                    "--state",
+                    self.work / "shared.sqlite",
+                    *(["--allow-temporary-editor"] if stage == "shared" else []),
+                )
+                self.assertEqual(output.count("Verified shared album"), 6, output)
+                current = self.check_shared(users, resolved, stage)
+                if previous:
+                    self.assertEqual(current, previous)
+                previous = current
+            dest.compose("stop")
             plan = cli(self.work, "immich-restore-shared", "--config", config, "--show-mappings")
             self.assertEqual(plan.count("  Create as "), 4, plan)
             self.assertEqual(plan.count("  Reuse "), 2, plan)
@@ -95,6 +134,32 @@ class MultiAccount(unittest.TestCase):
                         [line.strip() for line in section.splitlines() if " -> " in line],
                         [f"{self.ids[m]} -> {resolved[self.ids[m]]}" for m in members],
                     )
+
+    def check_shared(self, users, resolved, stage):
+        albums = {}
+        for name, user in users.items():
+            _, data = user.snapshot(f"{name}/{stage}")
+            expected = []
+            for title, desc, owner, roles, members in ALBUMS:
+                if name != owner and name not in roles:
+                    continue
+                expected.append(desc)
+                (album,) = [row for row in data["albums"] if row["description"] == desc]
+                self.assertEqual(album["name"], title)
+                self.assertEqual(albums.setdefault(desc, album["id"]), album["id"])
+                if self.album_ids[desc] in resolved:
+                    self.assertEqual(album["id"], resolved[self.album_ids[desc]])
+                self.assertCountEqual(album["asset_ids"], [resolved[self.ids[m]] for m in members])
+                self.assertCountEqual(
+                    album["users"],
+                    [
+                        dict(user_id=users[label].owner, role=role)
+                        for label, role in {owner: "owner", **roles}.items()
+                    ],
+                )
+            self.assertCountEqual([row["description"] for row in data["albums"]], expected)
+        self.assertEqual(len(set(albums.values())), len(ALBUMS))
+        return albums
 
     def restore_pass(self, users, exports, stage):
         for name, user in users.items():
