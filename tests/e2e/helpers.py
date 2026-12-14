@@ -15,12 +15,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run(work, *args, extra=None):
+def run(work, *args, extra=None, expected=0):
     env = {"PATH": os.environ["PATH"], "HOME": str(work), **(extra or {})}
     result = subprocess.run(args, cwd=work, env=env, capture_output=True, text=True, timeout=300)
-    if result.returncode:
+    if result.returncode != expected:
         raise RuntimeError(f"{args[0]} failed\n{result.stdout}\n{result.stderr}")
-    return result.stdout
+    return result.stdout if not expected else result.stderr
 
 
 def cli(work, command, *args):
@@ -43,11 +43,17 @@ class Account:
         self.url = f"http://127.0.0.1:{port}"
         self.key = None
 
-    def login(self, user):
+    def login(self, user, *, with_read_key=False):
         token = self.api("auth/login", user)["accessToken"]
         self.key = self.api("api-keys", dict(name="trial", permissions=["all"]), token=token)[
             "secret"
         ]
+        if with_read_key:
+            self.read_key = self.api(
+                "api-keys",
+                dict(name="read-only", permissions=["user.read", "asset.read", "album.read"]),
+                token=token,
+            )["secret"]
         self.config.write_text(f"[immich]\nserver = {self.url}\napi_key = {self.key}\n")
         self.owner = self.api("users/me")["id"]
 
@@ -131,11 +137,11 @@ class Server(Account):
         self.api("auth/admin-sign-up", dict(**user, name="Trial"))
         self.login(user)
 
-    def add_user(self, name):
+    def add_user(self, name, *, with_read_key=False):
         user = dict(email=f"{name}@example.org", password=secrets.token_hex(18))
         self.api("admin/users", dict(**user, name=name, shouldChangePassword=False))
         account = Account(self.work, name, self.port)
-        account.login(user)
+        account.login(user, with_read_key=with_read_key)
         return account
 
 

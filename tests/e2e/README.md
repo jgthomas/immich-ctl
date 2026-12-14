@@ -82,11 +82,37 @@ requires zero reported uploads and unchanged asset and album IDs.
 The test selects two albums with repeated `--album-id` options, checks that
 other albums remain untouched, then resumes with the full plan. Shared apply
 creates four albums and reuses two in total. It uses each
-contributor's own key and temporarily promotes one viewer. The test verifies
+contributor's own key. C contributes as a viewer in three albums. A's Memories
+album is reserved for uninterrupted promotion, contribution and demotion
+during full apply. B's Memories and Holiday exercise recovery. The test verifies
 all nine albums, exact membership and final roles from every participant's
 snapshot. It repeats apply without temporary editor permission and checks for
 unchanged IDs. With both servers stopped it also checks the offline preview
 against the independent restore mappings.
+
+### Shared restore interruption and failure tests
+
+With the source stopped, the multi-account test runs a child process that
+exits abruptly at six write boundaries. The child calls the real shared
+restore entry point and bypasses Python cleanup using `os._exit`. All recovery
+commands use the ordinary CLI against the same destination and SQLite state.
+
+| Interruption or failure | Checks on recovery |
+|---|---|
+| Before sending an album creation request | Ordinary resume stops. After confirming absence, explicit retry creates one album. |
+| After Immich creates an album, before saving its ID | Ordinary resume stops. The empty private album can be adopted without duplication. |
+| After recording a promotion, before sending it | Resume retains the grant until explicit confirmation of the viewer role. |
+| After promoting a viewer | With the viewer's credentials, individual state and recovery TOML unavailable, the owner can revoke editor access. |
+| Owner uses a read-only key | Immich rejects promotion. The viewer stays a viewer and the restore can retry without manual confirmation. |
+| Viewer uses a read-only key | Promotion succeeds, the contribution fails, and cleanup restores viewer access. A later attempt adds the missing photo. |
+| After demotion, before clearing the grant | Resume retains the grant until explicit confirmation. The contribution survives and a further resume needs no promotion. |
+| After the viewer adds their photo, before demotion | Ordinary resume revokes editor access and keeps the photo without another promotion. |
+
+The test checks live roles and both SQLite grant records between attempts.
+It checks the album, viewer, owner account and server while recovery is pending,
+then requires both records to be absent after cleanup. It covers crashes
+around acknowledged writes. It does not simulate a server still processing
+a request after a network timeout.
 
 ## Debugging
 

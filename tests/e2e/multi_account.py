@@ -3,10 +3,11 @@
 import hashlib
 import json
 import sqlite3
+import sys
 import unittest
 from contextlib import closing
 
-from helpers import cli, run, trial
+from helpers import ROOT, cli, run, trial
 
 COUNTS = {"A": 10, "B": 8, "C": 6}
 # Unique descriptions identify the two albums called Memories.
@@ -19,8 +20,8 @@ ALBUMS = [
     ("Holiday", "holiday", "B", {"A": "editor", "C": "viewer"}, ["A3", "B3", "C3"]),
     ("Shared collection", "collection", "C", {"A": "viewer"}, ["C2"]),
     ("Shared empty", "empty", "A", {"B": "viewer", "C": "viewer"}, []),
-    ("Memories", "memories-a", "A", {"C": "editor"}, ["A2", "C3"]),
-    ("Memories", "memories-b", "B", {"C": "editor"}, ["B2", "C4"]),
+    ("Memories", "memories-a", "A", {"C": "viewer"}, ["A2", "C3"]),
+    ("Memories", "memories-b", "B", {"C": "viewer"}, ["B2", "C4"]),
 ]
 
 
@@ -64,7 +65,11 @@ class MultiAccount(unittest.TestCase):
                 print(f"{name}: {COUNTS[name]} originals verified offline", flush=True)
 
             dest = start("destination")
-            users = {"A": dest, "B": dest.add_user("restored-b"), "C": dest.add_user("restored-c")}
+            users = {
+                "A": dest,
+                "B": dest.add_user("restored-b", with_read_key=True),
+                "C": dest.add_user("restored-c", with_read_key=True),
+            }
             owners = {u.owner for u in users.values()}
             self.assertEqual(len(owners), 3)
             self.assertTrue(owners.isdisjoint(u.owner for u in self.users.values()))
@@ -100,6 +105,7 @@ class MultiAccount(unittest.TestCase):
                 expected = {"private-" + label.lower(), "empty"}
                 expected.add("collection" if label == "C" else "family")
                 self.assertEqual(visible, expected)
+            self.interruptions(users, config, resolved)
             previous = None
             for stage in ("shared", "resumed"):
                 output = cli(
@@ -113,6 +119,7 @@ class MultiAccount(unittest.TestCase):
                     *(["--allow-temporary-editor"] if stage == "shared" else []),
                 )
                 self.assertEqual(output.count("Verified shared album"), 6, output)
+                self.check_grants()
                 current = self.check_shared(users, resolved, stage)
                 if previous:
                     self.assertEqual(current, previous)
@@ -121,7 +128,7 @@ class MultiAccount(unittest.TestCase):
             plan = cli(self.work, "immich-restore-shared", "--config", config, "--show-mappings")
             self.assertEqual(plan.count("  Create as "), 4, plan)
             self.assertEqual(plan.count("  Reuse "), 2, plan)
-            self.assertEqual(plan.count("temporary editor needed"), 1, plan)
+            self.assertEqual(plan.count("temporary editor needed"), 3, plan)
             resolved = {old: new for rows in first.values() for _, old, new in rows}
             for _, desc, owner, roles, members in ALBUMS:
                 identity = self.album_ids[desc]
@@ -134,6 +141,137 @@ class MultiAccount(unittest.TestCase):
                         [line.strip() for line in section.splitlines() if " -> " in line],
                         [f"{self.ids[m]} -> {resolved[self.ids[m]]}" for m in members],
                     )
+
+    def check_grants(self, target=None, owner=None, viewer=None):
+        state = self.work / "shared.sqlite"
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = list(
+                db.execute(
+                    "SELECT kind, source, destination FROM restore_ids WHERE kind IN ('temporary', 'temporary-owner') ORDER BY kind"
+                )
+            )
+        if target is None:
+            self.assertEqual(rows, [])
+            return
+        grant, context = rows
+        self.assertEqual(grant, ("temporary", target, viewer.owner))
+        self.assertEqual(context[:2], ("temporary-owner", target))
+        self.assertEqual(
+            json.loads(context[2]), ["B", owner.url + "/api", owner.owner, viewer.owner]
+        )
+
+    def interruptions(self, users, config, resolved):
+        owner, viewer = users["B"], users["C"]
+        state = self.work / "shared.sqlite"
+        base = ["--config", config, "--apply", "--state", state, "--album-id"]
+        holiday = [*base, self.album_ids["holiday"], "--allow-temporary-editor"]
+        command = "immich-restore-shared"
+
+        def crash(point, *args):
+            run(
+                self.work,
+                sys.executable,
+                ROOT / "tests/e2e/interrupt_shared.py",
+                point,
+                *args,
+                expected=86,
+            )
+            print(f"Interrupted shared restore at {point}", flush=True)
+
+        def refused(message, *args):
+            error = run(self.work, sys.executable, ROOT / command, *args, expected=1)
+            self.assertIn(message, error)
+            self.assertNotIn("Traceback", error)
+
+        def albums(desc):
+            return [a["id"] for a in owner.api("albums") if a["description"] == desc]
+
+        def roles(target):
+            album = owner.api("albums/" + target)
+            return {u["user"]["id"]: u["role"] for u in album["albumUsers"]}
+
+        def members(target, stage):
+            _, snapshot = owner.snapshot(f"B/{stage}")
+            (album,) = [a for a in snapshot["albums"] if a["id"] == target]
+            return album["asset_ids"]
+
+        # The same journal entry can represent either outcome of a lost POST.
+        memories = self.album_ids["memories-b"]
+        retry = [*base, memories, "--allow-temporary-editor"]
+        crash("before-create", *retry)
+        refused("Creation outcome unknown", *retry)
+        self.assertEqual(albums("memories-b"), [])
+        crash("demoted", *retry, "--retry-pending-album", memories)
+        (target,) = albums("memories-b")
+        self.assertIn(resolved[self.ids["C4"]], members(target, "demoted"))
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+        self.check_grants(target, owner, viewer)
+        refused(f"--confirm-viewer {target} {viewer.owner}", *base, memories)
+        self.check_grants(target, owner, viewer)
+        cli(self.work, command, *base, memories, "--confirm-viewer", target, viewer.owner)
+        self.check_grants()
+        cli(self.work, command, *base, memories)
+        self.assertEqual(albums("memories-b"), [target])
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+        self.check_grants()
+
+        crash("created", *holiday)
+        (target,) = albums("holiday")
+        refused("Creation outcome unknown", *holiday)
+        self.assertEqual(albums("holiday"), [target])
+        self.assertEqual(roles(target), {owner.owner: "owner"})
+        self.assertEqual(members(target, "created"), [])
+        crash("promoted", *holiday, "--adopt-album", target)
+        self.assertEqual(roles(target)[viewer.owner], "editor")
+        self.check_grants(target, owner, viewer)
+
+        # Emergency recovery has only the owner's credentials and shared journal.
+        for file in (viewer.config, self.work / "C/restore.sqlite", config):
+            file.rename(file.with_suffix(".held"))
+        cli(self.work, command, "--apply", "--state", state, "--recover-viewer", owner.config)
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+        self.check_grants()
+        for file in (viewer.config, self.work / "C/restore.sqlite", config):
+            file.with_suffix(".held").rename(file)
+
+        # Deny promotion first, then deny the asset write after a successful promotion.
+        for account in (owner, viewer):
+            original = account.config.read_text()
+            account.config.write_text(original.replace(account.key, account.read_key))
+            try:
+                refused("Immich denied the album operation (HTTP 403)", *holiday)
+            finally:
+                account.config.write_text(original)
+            self.assertEqual(roles(target)[viewer.owner], "viewer")
+            self.check_grants()
+        self.assertNotIn(resolved[self.ids["C3"]], members(target, "rejected"))
+
+        # A recorded promotion with no observed role change still needs confirmation.
+        crash("before-promotion", *holiday)
+        refused(f"--confirm-viewer {target} {viewer.owner}", *holiday)
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+        self.check_grants(target, owner, viewer)
+        cli(
+            self.work,
+            command,
+            *base,
+            self.album_ids["holiday"],
+            "--confirm-viewer",
+            target,
+            viewer.owner,
+        )
+        self.check_grants()
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+
+        crash("contributed", *holiday)
+        self.assertEqual(roles(target)[viewer.owner], "editor")
+        self.check_grants(target, owner, viewer)
+        self.assertIn(resolved[self.ids["C3"]], members(target, "contributed"))
+        # No second promotion should be necessary after the contribution committed.
+        cli(self.work, command, *base, self.album_ids["holiday"])
+        self.assertEqual(roles(target)[viewer.owner], "viewer")
+        self.check_grants()
+        self.assertEqual(albums("holiday"), [target])
 
     def check_shared(self, users, resolved, stage):
         albums = {}
@@ -322,7 +460,10 @@ class MultiAccount(unittest.TestCase):
                 # A already sees C3 through Holiday. C is not A's partner.
                 self.add(a, path, "C3")
             elif desc == "memories-b":
+                role_path = path + "/user/" + c.owner
+                b.api(role_path, dict(role="editor"), "PUT")
                 self.add(c, path, "C4")
+                b.api(role_path, dict(role="viewer"), "PUT")
 
     def check_export(self, name, archive, data):
         owned = {label for label in self.ids if label[0] == name}

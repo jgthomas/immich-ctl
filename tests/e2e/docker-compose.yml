@@ -14,7 +14,11 @@ services:
       - media:/data
     ports:
       - "127.0.0.1::2283"
-    depends_on: [redis, database]
+    depends_on:
+      redis:
+        condition: service_started
+      database:
+        condition: service_healthy
   redis:
     image: docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
   database:
