@@ -29,6 +29,7 @@ class SharedApplyTests(unittest.TestCase):
         self.users = {}
         self.clients = {}
         self.writes = []
+        self.cover = None
         self.created = False
         self.members = set()
         self.roles = {}
@@ -100,6 +101,7 @@ class SharedApplyTests(unittest.TestCase):
         return dict(
             id=self.target,
             albumName="Trip",
+            albumThumbnailAssetId=self.cover,
             hasSharedLink=False,
             description=self.plan[self.source].album.description,
             albumUsers=[dict(user=dict(id=u), role=r) for u, r in self.roles.items()],
@@ -135,6 +137,14 @@ class SharedApplyTests(unittest.TestCase):
             if self.lose_creation:
                 raise OSError("lost")
             return self.album()
+        if method == "PATCH":
+            self.assertEqual(source, self.a)
+            self.assertEqual(path, "/albums/" + self.target)
+            self.assertEqual(self.members, {self.new})
+            self.assertEqual(self.roles[self.viewer], "viewer")
+            self.assertEqual(data, {"albumThumbnailAssetId": self.new})
+            self.cover = self.new
+            return self.album()
         self.assertEqual(method, "PUT")
         root = "/albums/" + self.target
         if path == root + "/assets":
@@ -162,6 +172,89 @@ class SharedApplyTests(unittest.TestCase):
             apply_shared(
                 self.users, self.plan, self.state, allow, adopt, retry, confirm_viewer=confirm
             )
+
+    def test_contributor_cover_set_after_membership_and_cleanup(self):
+        self.plan[self.source].album.cover = self.old
+        self.apply()
+        self.assertEqual(self.cover, self.new)
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT source,destination FROM restore_ids WHERE kind='cover'"
+                ).fetchall(),
+                [(self.source, self.target)],
+            )
+        self.assertEqual(self.writes[-1][1], "PATCH")
+        self.writes.clear()
+        self.apply(False)
+        self.cover = None
+        with self.assertRaisesRegex(ValidationError, "Previously verified cover changed"):
+            self.apply(False)
+        self.assertFalse(self.writes)
+
+    def test_individual_cover_drift_blocks_first_invitation(self):
+        self.created = True
+        owner = self.users[self.a]
+        owner.albums[self.source] = self.target
+        owner.verified_covers.add(self.source)
+        owner.inventory[self.old] = self.users[self.b].inventory[self.old]
+        self.asset["ownerId"] = owner.destination
+        item = self.plan[self.source]
+        item.existing = self.target
+        item.album.cover = self.old
+        item.contributions = {self.a: [(self.old, self.new)]}
+        self.members.add(self.new)
+        self.cover = uid()
+        with patch.object(
+            self.clients[self.a],
+            "read",
+            side_effect=lambda path: (
+                self.asset if path == "/assets/" + self.new else self.read(self.a, path)
+            ),
+        ):
+            with self.assertRaisesRegex(ValidationError, "Previously verified cover changed"):
+                self.apply(False)
+            self.assertFalse(self.writes)
+
+            # A change after preflight must not be silently patched either.
+            def edit_after_invite(method, path, data):
+                self.write(self.a, method, path, data)
+                self.cover = uid()
+
+            self.cover = self.new
+            with (
+                patch.object(self.clients[self.a], "request", side_effect=edit_after_invite),
+                self.assertRaisesRegex(ValidationError, "Previously verified cover changed"),
+            ):
+                self.apply(False)
+            self.cover = self.new
+            self.apply(False)
+            self.assertEqual(
+                [entry[2] for entry in self.writes], ["/albums/" + self.target + "/users"]
+            )
+
+    def test_late_shared_cover_drift_prevents_earlier_creation(self):
+        self.plan[self.source].album.cover = self.old
+        self.apply()
+        self.cover = uid()
+        self.writes.clear()
+        other = PlannedAlbum(
+            Album("Earlier", None, self.a, {self.a: "owner", self.b: "viewer"}, set()), None, {}
+        )
+        self.plan = {uid(): other, **self.plan}
+        with self.assertRaisesRegex(ValidationError, "Previously verified cover changed"):
+            self.apply(False)
+        self.assertFalse(self.writes)
+
+    def test_shared_cover_marker_must_match_album(self):
+        self.plan[self.source].album.cover = self.old
+        self.apply()
+        self.writes.clear()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE restore_ids SET destination=? WHERE kind='cover'", (uid(),))
+        with self.assertRaisesRegex(ValidationError, "Shared cover mapping differs"):
+            self.apply(False)
+        self.assertFalse(self.writes)
 
     def test_editor_contribution_and_metadata(self):
         album = self.plan[self.source].album

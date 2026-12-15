@@ -21,13 +21,14 @@ repository CLIs directly. No account setup or production configuration is needed
    album memberships with the fixture using source IDs.
 3. Stop the source before preview and restore. Check the snapshot captured the
    cover for each album, stack membership and primary asset. Check that preview
-   explicitly defers their recovery.
+   plans both covers and the complete stack.
 4. Restore into a fresh instance. Compare downloaded originals byte for byte
    against the fixtures and decode them with FFmpeg. Check ownership, names,
    visibility, favourites, capture times, sidecar modification times, motion
    linkage and exact album membership.
 5. Repeat with the same SQLite file. Require zero reported uploads and unchanged
-   asset and album IDs, and verify the destination again. Both passes check
+   asset, album and stack IDs. Recheck the selected cover on each album,
+   stack members and primary asset. Both passes check
    membership via a new destination snapshot and a direct API query.
 
 The synthetic Live Photo exercises Immich's link handling. Camera-specific
@@ -85,7 +86,8 @@ creates four albums and reuses two in total. It uses each
 contributor's own key. C contributes as a viewer in three albums. A's Memories
 album is reserved for uninterrupted promotion, contribution and demotion
 during full apply. B's Memories and Holiday exercise recovery. The test verifies
-all nine albums, exact membership and final roles from every participant's
+all nine albums, exact membership, selected covers (including other owners’
+photos) and final roles from every participant's
 snapshot. It repeats apply without temporary editor permission and checks for
 unchanged IDs. With both servers stopped it also checks the offline preview
 against the independent restore mappings.

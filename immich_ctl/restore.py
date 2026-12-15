@@ -13,6 +13,7 @@ from immich_ctl.album import asset_id
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_apply import Upload, apply_restore, upload_from_backup
+from immich_ctl.restore_relationships import album_cover, plan_stacks
 
 
 @dataclass
@@ -25,6 +26,8 @@ class RestorePlan:
     problems: list[str] = field(default_factory=list)
     unused_sidecars: int = 0
     motion_ids: dict[str, str] = field(default_factory=dict)
+    covers: dict[str, str] = field(default_factory=dict)
+    stacks: dict[str, list[str]] = field(default_factory=dict)
     descriptions: dict[str, str | None] = field(default_factory=dict)
 
     @property
@@ -188,7 +191,13 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
         for identity in plan.uploads
         if identity not in motion_ids or motion_ids[identity] in plan.uploads
     }
-    covers = 0
+    plan.stacks = plan_stacks(
+        by_id(data.get("stacks", [])),
+        {i for i, user in owners.items() if user == owner},
+        wanted,
+        selection is not None,
+        plan.deferred,
+    )
     for identity, album in by_id(data["albums"]).items():
         label = f"{album['name']!r} ({identity})"
         album_owners = [
@@ -238,15 +247,9 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
                 continue
             plan.albums[identity] = (name, members)
             plan.descriptions[identity] = description
-            covers += int(album.get("cover_asset_id") is not None)
-    if covers:
-        plan.deferred.append(f"Saved album covers deferred: {covers}.")
-    stacks = sum(
-        selection is None or not wanted.isdisjoint(stack["asset_ids"])
-        for stack in data.get("stacks", [])
-    )
-    if stacks:
-        plan.deferred.append(f"Saved asset stacks deferred: {stacks}.")
+            cover = album_cover(album, set(members))
+            if cover:
+                plan.covers[identity] = cover
     return plan
 
 
@@ -301,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(plan.albums)} complete owned albums.")
     for identity, (name, members) in plan.albums.items():
         print(f"  {name!r} ({identity}): {len(members)} members")
+    print(f"{len(plan.covers)} saved album covers and {len(plan.stacks)} complete asset stacks.")
     if plan.unused_sidecars:
         print(f"{plan.unused_sidecars} sidecars outside the restore scope.")
     for deferred in plan.deferred:

@@ -164,6 +164,20 @@ class RestoreValidationTest(unittest.TestCase):
             code = main(["--archive", str(self.archive), "--snapshot", str(self.snapshot), *args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_album_recovery_requires_valid_uuid_before_apply(self):
+        for option in ("--adopt-album", "--retry-pending-album"):
+            with self.subTest(option=option), self.assertRaises(SystemExit) as stopped:
+                self.cli(
+                    "--apply",
+                    "--config",
+                    "destination.ini",
+                    "--state",
+                    "state.db",
+                    option,
+                    "invalid",
+                )
+            self.assertEqual(stopped.exception.code, 2)
+
     def test_cli_distinguishes_a_subset_from_full_restore(self):
         selected, _, _ = self.add_asset("a.jpg", b"selected")
         other, original, _ = self.add_asset("b.jpg", b"missing")
@@ -391,22 +405,42 @@ class RestoreValidationTest(unittest.TestCase):
         for member in (first, second):
             self.add_album("With cover", [member], self.owner)
             self.data["albums"][-1]["cover_asset_id"] = member
-        self.data["stacks"] = [{"asset_ids": [first, second]}, {"asset_ids": [third, fourth]}]
-        self.assertIn("Saved album covers deferred: 2.", self.plan().deferred)
-        self.assertIn("Saved asset stacks deferred: 1.", self.plan({first}).deferred)
-        self.assertIn("Saved asset stacks deferred: 2.", self.plan({first, third}).deferred)
+        self.data["stacks"] = [
+            dict(id=str(uuid4()), primary_asset_id=a, asset_ids=[a, b])
+            for a, b in [(first, second), (third, fourth)]
+        ]
+        self.assertCountEqual(self.plan().covers.values(), [first, second])
+        self.assertEqual(sum(row.startswith("Stack ") for row in self.plan({first}).deferred), 1)
+        self.assertEqual(
+            sum(row.startswith("Stack ") for row in self.plan({first, third}).deferred), 2
+        )
 
-    def test_preview_reports_saved_covers_and_stacks_as_deferred(self):
+    def test_trash_defers_stacks_and_foreign_members_fail(self):
+        a, _, _ = self.add_asset("a.jpg", b"a", is_trashed=True)
+        b, _, _ = self.add_asset("b.jpg", b"b", is_trashed=True)
+        c, _, _ = self.add_asset("c.jpg", b"c")
+        stack = str(uuid4())
+        self.data["stacks"] = [dict(id=stack, primary_asset_id=a, asset_ids=[a, b])]
+        plan = self.plan()
+        self.assertEqual(plan.stacks, {})
+        self.assertEqual(plan.deferred, [f"Stack {stack} includes trashed or unselected assets."])
+        self.assertFalse(self.plan({c}).deferred)
+        self.data["assets"][0]["owner_id"] = self.partner
+        self.assertIn("foreign asset", self.cli()[2])
+
+    def test_preview_reports_saved_covers_and_stacks(self):
         first, _, _ = self.add_asset("a.jpg", b"first")
         second, _, _ = self.add_asset("b.jpg", b"second")
         self.add_album("With cover", [first, second], self.owner)
         self.data["albums"][0]["cover_asset_id"] = second
-        self.data["stacks"] = [{"id": str(uuid4()), "asset_ids": [first, second]}]
+        self.data["stacks"] = [
+            {"id": str(uuid4()), "primary_asset_id": second, "asset_ids": [first, second]}
+        ]
         code, stdout, stderr = self.cli()
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("1 complete owned albums", stdout)
-        self.assertIn("Saved album covers deferred: 1.", stdout)
-        self.assertIn("Saved asset stacks deferred: 1.", stdout)
+        self.assertIn("1 saved album covers", stdout)
+        self.assertIn("1 complete asset stacks", stdout)
 
     def test_preview_rejects_live_photo_that_would_hide_a_timeline_video(self):
         motion, _, _ = self.add_asset("motion.mov", b"video")

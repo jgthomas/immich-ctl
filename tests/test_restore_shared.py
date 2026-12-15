@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from immich_ctl.restore_apply import completion_digest, open_state, record
-from immich_ctl.restore_shared import album_record, main
+from immich_ctl.restore_shared import album_record, main, read_account
 
 
 def uid():
@@ -86,6 +86,52 @@ class SharedTests(unittest.TestCase):
         message = out.getvalue() + err.getvalue()
         self.assertEqual(result, code, message)
         return message
+
+    def test_cover_must_match_across_accounts(self):
+        self.albums[0]["cover_asset_id"] = self.y
+        self.write(0)
+        self.assertIn("Conflicting snapshots", self.preview())
+        self.write(1)
+        self.assertIn("Restore cover from B", self.preview(0))
+        self.albums[0]["cover_asset_id"] = uid()
+        self.write(0)
+        self.assertIn("not an album member", self.preview())
+
+    def test_shared_identity_survives_individual_relationship_upgrade(self):
+        snapshot = self.root / "A.json"
+        state = self.root / "A.db"
+        before = read_account("A", snapshot, state)
+        with closing(sqlite3.connect(state)) as db:
+            self.assertEqual(
+                before.digest, db.execute("SELECT digest FROM restore_complete").fetchone()[0]
+            )
+        self.write(
+            0,
+            rows=[
+                ("asset", self.x, self.target[0]),
+                ("album", self.empty, self.saved),
+                ("stack", uid(), uid()),
+                ("cover", self.empty, self.saved),
+            ],
+        )
+        after = read_account("A", snapshot, state)
+        self.assertEqual(after.digest, before.digest)
+        self.assertFalse(before.verified_covers)
+        self.assertEqual(after.verified_covers, {self.empty})
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("DELETE FROM restore_ids WHERE kind='stack'")
+        self.assertIn("saved mappings differ", self.preview())
+
+    def test_cover_marker_must_reference_mapped_album(self):
+        self.write(
+            0,
+            rows=[
+                ("asset", self.x, self.target[0]),
+                ("album", self.empty, self.saved),
+                ("cover", self.empty, uid()),
+            ],
+        )
+        self.assertIn("Individual cover mapping differs", self.preview())
 
     def test_offline_read_only(self):
         before = {p: p.read_bytes() for p in self.root.iterdir()}

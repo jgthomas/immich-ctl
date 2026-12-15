@@ -19,6 +19,7 @@ from urllib.request import Request
 from immich_ctl.album import AlbumClient, asset_id, owned_album
 from immich_ctl.config import load_config
 from immich_ctl.folder_validate import RESPONSE_LIMIT, ValidationError, timestamp
+from immich_ctl.restore_relationships import ensure_cover, restore_stacks
 from immich_ctl.snapshot import search_assets
 
 if TYPE_CHECKING:
@@ -321,6 +322,7 @@ def restore_albums(
         record(db, "album", pending, adopt)
         saved[pending] = adopt
 
+    covers = mapped_ids(db, "cover")
     for identity, (name, source_members) in plan.albums.items():
         members = {mapping[value] for value in source_members}
         destination = saved.get(identity)
@@ -341,17 +343,26 @@ def restore_albums(
             destination = asset_id(album["id"])
             record(db, "album", identity, destination)
         verify_album(client, owner, destination, name, members, plan.descriptions[identity])
+        if identity in plan.covers:
+            cover = mapping[plan.covers[identity]]
+            ensure_cover(client, owner, destination, cover, verified=identity in covers)
+            if identity not in covers:
+                record(db, "cover", identity, destination)
         print(f"Verified album {name!r} ({len(members)} members).")
 
 
-def completion_digest(db: sqlite3.Connection, server: str, owner: str, snapshot: str) -> str:
+def completion_digest(
+    db: sqlite3.Connection, server: str, owner: str, snapshot: str, *, shared: bool = False
+) -> str:
     """Bind the exact snapshot, verified destination and final mapping for offline reuse."""
     ((identity,),) = db.execute("SELECT id FROM restore_identity")
     digest = hashlib.sha256(json.dumps([identity, server, owner, snapshot]).encode())
     for row in db.execute(
         "SELECT kind, source, destination FROM restore_ids ORDER BY kind, source"
     ):
-        digest.update(json.dumps(row).encode())
+        # Older shared journals depend only on the original asset and album mappings.
+        if not shared or row[0] in {"asset", "album"}:
+            digest.update(json.dumps(row).encode())
     return digest.hexdigest()
 
 
@@ -401,11 +412,26 @@ def apply_restore(
         with open_state(
             state, plan_identity(include_favorites=True), plan_identity(include_favorites=False)
         ) as db:
+            relationships = hashlib.sha256(
+                json.dumps([plan.covers, plan.stacks], sort_keys=True).encode()
+            ).hexdigest()
+            binding = mapped_ids(db, "relationships")
+            if binding and binding != {"plan": relationships}:
+                raise ValidationError("Restore state belongs to a different cover or stack plan.")
             saved_albums = mapped_ids(db, "album")
             pending = check_album_recovery(saved_albums, adopt, retry)
             with db:
                 db.execute("DELETE FROM restore_complete")
+            if not binding:
+                record(db, "relationships", "plan", relationships)
             mapping = restore_originals(plan, uploads, client, owner, db)
+            saved_stacks = mapped_ids(db, "stack")
+            stacks = restore_stacks(client, plan.stacks, mapping, saved_stacks)
+            for old, target in stacks.items():
+                if old not in saved_stacks:
+                    record(db, "stack", old, target)
+            if stacks:
+                print(f"Verified {len(stacks)} destination stacks.")
             restore_albums(plan, client, owner, db, mapping, saved_albums, pending, adopt)
             if plan.snapshot_digest is not None:
                 digest = completion_digest(db, server, owner, plan.snapshot_digest)

@@ -37,8 +37,8 @@ class SingleAccount(unittest.TestCase):
             source.compose("stop")
             print("Source stopped. Checking archive offline.", flush=True)
             preview = self.restore()
-            self.assertIn("Saved album covers deferred: 2", preview)
-            self.assertIn("Saved asset stacks deferred: 1", preview)
+            self.assertIn("2 saved album covers", preview)
+            self.assertIn("1 complete asset stacks", preview)
             dest = start("destination")
             self.assertNotEqual(source.owner, dest.owner)
             self.assertIn("(10 uploaded)", self.restore(dest))
@@ -160,6 +160,9 @@ class SingleAccount(unittest.TestCase):
         self.assertCountEqual([a["checksum"] for a in assets], list(self.by_hash))
         ids = {self.by_hash[a["checksum"]]: a["id"] for a in assets}
         self.check_snapshot_albums(data, ids)
+        (stack,) = data["stacks"]
+        self.assertEqual(stack["primary_asset_id"], ids[self.ids.index(self.primary)])
+        self.assertCountEqual(stack["asset_ids"], [ids[7], ids[8]])
         for i, name in enumerate(NAMES):
             path = "assets/" + ids[i]
             a = dest.api(path)
@@ -185,6 +188,7 @@ class SingleAccount(unittest.TestCase):
         for title, description, members in ALBUMS:
             album = dest.api("albums/" + album_ids[description])
             self.assertEqual(album["albumName"], title)
+            self.assertEqual(album["albumThumbnailAssetId"], ids[members[-1]] if members else None)
             owners = [u["user"]["id"] for u in album["albumUsers"] if u["role"] == "owner"]
             self.assertEqual(owners, [dest.owner])
             # Album details omit members in v3.4.2. The fixture fits on one page.
@@ -201,7 +205,7 @@ class SingleAccount(unittest.TestCase):
             )["assets"]
             self.assertIsNone(page["nextCursor"])
             self.assertCountEqual([a["id"] for a in page["items"]], [ids[i] for i in members])
-        return ids, album_ids
+        return ids, album_ids, stack["id"]
 
 
 if __name__ == "__main__":

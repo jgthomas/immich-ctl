@@ -284,6 +284,9 @@ class MultiAccount(unittest.TestCase):
                 expected.append(desc)
                 (album,) = [row for row in data["albums"] if row["description"] == desc]
                 self.assertEqual(album["name"], title)
+                self.assertEqual(
+                    album["cover_asset_id"], resolved[self.ids[members[-1]]] if members else None
+                )
                 self.assertEqual(albums.setdefault(desc, album["id"]), album["id"])
                 if self.album_ids[desc] in resolved:
                     self.assertEqual(album["id"], resolved[self.album_ids[desc]])
@@ -354,7 +357,10 @@ class MultiAccount(unittest.TestCase):
             state = self.work / name / "restore.sqlite"
             with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
                 self.assertCountEqual(
-                    db.execute("SELECT kind, source, destination FROM restore_ids"), rows
+                    db.execute(
+                        "SELECT kind, source, destination FROM restore_ids WHERE kind IN ('asset','album')"
+                    ),
+                    rows,
                 )
             mappings[name] = sorted(rows)
         # Equal bytes in different accounts must still have independent destination IDs.
@@ -465,6 +471,9 @@ class MultiAccount(unittest.TestCase):
                 self.add(c, path, "C4")
                 b.api(role_path, dict(role="viewer"), "PUT")
 
+            if members:
+                user.api(path, dict(albumThumbnailAssetId=self.ids[members[-1]]), "PATCH")
+
     def check_export(self, name, archive, data):
         owned = {label for label in self.ids if label[0] == name}
         expected = {self.ids[k] for k in owned}
@@ -491,6 +500,7 @@ class MultiAccount(unittest.TestCase):
             expected_albums.add(identity)
             album = albums[identity]
             self.assertEqual((album["name"], album["description"]), (title, desc))
+            self.assertEqual(album["cover_asset_id"], self.ids[members[-1]] if members else None)
             self.assertCountEqual(album["asset_ids"], [self.ids[m] for m in members])
             self.assertCountEqual(
                 album["users"],

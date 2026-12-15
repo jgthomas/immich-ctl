@@ -14,6 +14,7 @@ from immich_ctl.album import BATCH_SIZE, AlbumClient, PermissionRejected, asset_
 from immich_ctl.config import load_config
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_apply import check_album_recovery, mapped_ids, open_state, record
+from immich_ctl.restore_relationships import ensure_cover
 from immich_ctl.snapshot import album_users, asset_record, search_assets
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ def inspect_album(
     target: str,
     *,
     complete: bool = False,
+    expected_cover: str | None = None,
 ) -> tuple[dict[str, str], set[str]]:
     album = item.album
     owner = users[album.owner].destination
@@ -85,6 +87,8 @@ def inspect_album(
         or (data.get("description") or None) != (album.description or None)
     ):
         raise ValidationError(f"Unexpected destination metadata or public link for album {target}.")
+    if expected_cover is not None and data.get("albumThumbnailAssetId") != expected_cover:
+        raise ValidationError(f"Previously verified cover changed for album {target}.")
     actual = {u["user_id"]: u["role"] for u in album_users(data["albumUsers"]) or []}
     expected = {users[k].destination: v for k, v in album.roles.items()}
     if (
@@ -270,6 +274,10 @@ def apply_shared(
     ).hexdigest()
     with open_state(state, identity, identity) as db:
         saved = mapped_ids(db, "album")
+        covers = mapped_ids(db, "cover")
+        verified_covers = set(covers)
+        for user in users.values():
+            verified_covers.update(user.verified_covers)
         done = mapped_ids(db, "verified")
         if adopt is not None:
             adopt = asset_id(adopt)
@@ -287,6 +295,8 @@ def apply_shared(
             if new:
                 known.add(asset_id(new))
         targets = {old: item.existing or saved.get(old) for old, item in plan.items()}
+        if any(not target or targets.get(old) != target for old, target in covers.items()):
+            raise ValidationError("Shared cover mapping differs from its album.")
         # Repair an interrupted temporary grant before processing any new changes.
         temporary = mapped_ids(db, "temporary")
         if confirm_viewer is not None:
@@ -332,7 +342,12 @@ def apply_shared(
                 raise ValidationError("Verified album mapping changed.")
             if target:
                 participants, members = inspect_album(
-                    clients[owner], users, item, target, complete=old in done
+                    clients[owner],
+                    users,
+                    item,
+                    target,
+                    complete=old in done,
+                    expected_cover=item.destination_cover if old in verified_covers else None,
                 )
                 if old == pending and (members or len(participants) != 1):
                     raise ValidationError("Only an empty private album can be adopted.")
@@ -382,5 +397,18 @@ def apply_shared(
                     known.add(target)
                     record(db, "album", old, target)
                 reconcile(db, users, clients, item, target, allow_editor)
+            assert target is not None
+            cover = item.destination_cover
+            if cover is not None:
+                ensure_cover(
+                    clients[item.album.owner],
+                    users[item.album.owner].destination,
+                    target,
+                    cover,
+                    verified=old in verified_covers,
+                )
+                if old not in covers:
+                    record(db, "cover", old, target)
+            if old not in done:
                 record(db, "verified", old, target)
             print(f"Verified shared album {item.album.title!r} ({target}).")

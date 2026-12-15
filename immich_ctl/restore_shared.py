@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import tomllib
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,7 @@ from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore import by_id
 from immich_ctl.restore_apply import completion_digest, mapped_ids
+from immich_ctl.restore_relationships import album_cover
 from immich_ctl.restore_shared_apply import apply_shared, recover_pending
 
 
@@ -34,6 +35,7 @@ class Account:
     snapshots: dict[str, dict[str, Any]]
     digest: str
     config: Path | None = None
+    verified_covers: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -43,6 +45,7 @@ class Album:
     owner: str
     roles: dict[str, str]
     members: set[str]
+    cover: str | None = None
 
 
 def read_account(label: str, snapshot: Path, state: Path) -> Account:
@@ -70,8 +73,12 @@ def read_account(label: str, snapshot: Path, state: Path) -> Account:
             ) from error
         if completion_digest(db, server, owner, hashlib.sha256(raw).hexdigest()) != digest:
             raise ValueError("Snapshot or saved mappings differ from the completed restore.")
+        digest = completion_digest(db, server, owner, hashlib.sha256(raw).hexdigest(), shared=True)
         assets = {asset_id(k): asset_id(v) for k, v in mapped_ids(db, "asset").items() if v}
         albums = {asset_id(k): asset_id(v) for k, v in mapped_ids(db, "album").items() if v}
+        covers = mapped_ids(db, "cover")
+        if any(not target or albums.get(old) != target for old, target in covers.items()):
+            raise ValueError("Individual cover mapping differs from its album.")
     inventory = by_id(data["assets"])
     for asset in inventory.values():
         asset["owner_id"] = asset_id(asset["owner_id"])
@@ -89,6 +96,7 @@ def read_account(label: str, snapshot: Path, state: Path) -> Account:
         inventory,
         by_id(data["albums"]),
         digest,
+        verified_covers=set(covers),
     )
 
 
@@ -147,7 +155,8 @@ def album_record(row: dict[str, Any]) -> Album:
         or (description is not None and not isinstance(description, str))
     ):
         raise ValueError("Invalid album metadata.")
-    return Album(title, description, owner, roles, {asset_id(i) for i in row["asset_ids"]})
+    members = {asset_id(i) for i in row["asset_ids"]}
+    return Album(title, description, owner, roles, members, album_cover(row, members))
 
 
 @dataclass
@@ -155,6 +164,18 @@ class PlannedAlbum:
     album: Album
     existing: str | None
     contributions: dict[str, list[tuple[str, str]]]
+
+    @property
+    def destination_cover(self) -> str | None:
+        if self.album.cover is None:
+            return None
+        (cover,) = [
+            new
+            for pairs in self.contributions.values()
+            for source, new in pairs
+            if source == self.album.cover
+        ]
+        return cover
 
 
 def preview(
@@ -232,6 +253,8 @@ def preview(
             created += 1
             action = "Create"
         print(f"  {action} as {owner.label} ({len(album.members)} members)")
+        if album.cover:
+            print(f"  Restore cover from {users[owners[album.cover]].label}")
         for participant, role in sorted(album.roles.items()):
             pairs = contributions.get(participant, [])
             count = len(pairs)

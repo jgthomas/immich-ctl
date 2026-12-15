@@ -47,7 +47,7 @@ class PermissionRejected(ValidationError):
 
 class AlbumClient(Client):
     def request(self, method: str, path: str, body: dict[str, Any]) -> Any:
-        if method not in {"POST", "PUT"}:
+        if method not in {"POST", "PUT", "PATCH"}:
             raise ValueError("Unsupported album operation.")
         request = Request(
             self.server + path,

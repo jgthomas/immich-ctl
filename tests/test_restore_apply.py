@@ -59,6 +59,10 @@ class RestoreApplyTest(unittest.TestCase):
         self.source = str(uuid4())
         self.assets = {}
         self.albums = {}
+        self.stacks = []
+        self.lose_stack = False
+        self.lose_cover = False
+        self.patches = []
         self.posts = []
         self.lose_upload = False
         self.lose_album = False
@@ -93,7 +97,9 @@ class RestoreApplyTest(unittest.TestCase):
 
             def do_GET(self):
                 path = self.path
-                if path == "/api/users/me":
+                if path == "/api/stacks":
+                    self.respond(test.stacks)
+                elif path == "/api/users/me":
                     self.respond({"id": test.owner})
                 elif path.startswith("/api/assets/"):
                     self.respond(
@@ -103,6 +109,17 @@ class RestoreApplyTest(unittest.TestCase):
                     self.respond(test.albums[path.rsplit("/", 1)[-1]])
                 else:
                     self.respond({}, 404)
+
+            def do_PATCH(self):
+                album = test.albums[self.path.split("/")[-1]]
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.patches.append((self.path, body))
+                album.update(body)
+                if test.lose_cover:
+                    test.lose_cover = False
+                    self.close_connection = True
+                    return
+                self.respond(album)
 
             def do_POST(self):
                 if self.headers.get("x-api-key") != "test-token":
@@ -176,6 +193,17 @@ class RestoreApplyTest(unittest.TestCase):
                         self.truncated_response()
                         return
                     self.respond({"id": identity, "status": "created"}, 201)
+                elif self.path == "/api/stacks":
+                    ids = json.loads(body)["assetIds"]
+                    stack = dict(
+                        id=identity, primaryAssetId=ids[0], assets=[dict(id=i) for i in ids]
+                    )
+                    test.stacks.append(stack)
+                    if test.lose_stack:
+                        test.lose_stack = False
+                        self.close_connection = True
+                        return
+                    self.respond(stack, 201)
                 elif self.path == "/api/albums":
                     if test.reject_album:
                         test.reject_album = False
@@ -275,6 +303,99 @@ class RestoreApplyTest(unittest.TestCase):
                 ]
             )
         return code, out.getvalue(), err.getvalue()
+
+    def test_recover_lost_stack_and_cover_responses(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        old = str(uuid4())
+        album = self.add_album("Stack", [a, b])
+        self.data["albums"][0]["cover_asset_id"] = a
+        self.data["stacks"] = [dict(id=old, primary_asset_id=b, asset_ids=[a, b])]
+        self.lose_stack = self.lose_cover = True
+        self.assertIn("outcome is unknown", self.apply()[2])
+        self.assertFalse(self.albums)
+        self.assertIn("outcome is unknown", self.apply()[2])
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts.count("/api/stacks"), 1)
+        (target,) = self.albums
+        ids = {a["originalFileName"]: a["id"] for a in self.assets.values()}
+        self.assertEqual(
+            self.patches, [("/api/albums/" + target, {"albumThumbnailAssetId": ids["a.jpg"]})]
+        )
+        self.assertEqual(self.stacks[0]["primaryAssetId"], ids["b.jpg"])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertCountEqual(
+                db.execute(
+                    "SELECT kind, source, destination FROM restore_ids WHERE kind IN ('stack','cover')"
+                ),
+                [("stack", old, self.stacks[0]["id"]), ("cover", album, target)],
+            )
+        self.data["stacks"][0]["primary_asset_id"] = a
+        self.assertIn("different cover or stack plan", self.apply()[2])
+        self.data["stacks"][0]["primary_asset_id"] = b
+        self.data["albums"][0]["cover_asset_id"] = b
+        self.assertIn("different cover or stack plan", self.apply()[2])
+        self.data["albums"][0]["cover_asset_id"] = a
+        self.albums[target]["albumThumbnailAssetId"] = ids["b.jpg"]
+        self.assertIn("Previously verified cover changed", self.apply()[2])
+        self.assertEqual(len(self.patches), 1)
+        self.stacks.clear()
+        self.assertIn("Missing destination stack", self.apply()[2])
+        self.assertEqual(self.posts.count("/api/stacks"), 1)
+
+    def test_two_albums_can_share_a_cover_and_resume_in_different_order(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        for name in ("One", "Two"):
+            self.add_album(name, [a, b])
+            self.data["albums"][-1]["cover_asset_id"] = a
+        self.assertEqual(self.apply()[0], 0)
+        self.data["albums"].reverse()
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(len(self.patches), 2)
+        self.assertEqual(len({album["albumThumbnailAssetId"] for album in self.albums.values()}), 1)
+        self.data["albums"][0]["cover_asset_id"] = b
+        self.assertIn("Restore state belongs to a different cover or stack plan.", self.apply()[2])
+        self.assertEqual(len(self.patches), 2)
+
+    def test_stack_only_restore_binds_primary(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        self.data["stacks"] = [dict(id=str(uuid4()), primary_asset_id=b, asset_ids=[a, b])]
+        code, output, err = self.apply()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Verified 1 destination stacks.", output)
+        self.data["stacks"][0]["primary_asset_id"] = a
+        self.assertIn("Restore state belongs to a different cover or stack plan.", self.apply()[2])
+
+    def test_empty_relationships_bound_and_legacy_migrated_once(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        self.add_album("Photos", [a, b])
+        self.assertEqual(self.apply()[0], 0)
+        self.posts.clear()
+        self.data["stacks"] = [dict(id=str(uuid4()), primary_asset_id=a, asset_ids=[a, b])]
+        self.assertIn("different cover or stack plan", self.apply()[2])
+        del self.data["stacks"]
+        self.data["albums"][0]["cover_asset_id"] = a
+        self.assertIn("different cover or stack plan", self.apply()[2])
+        self.assertFalse(self.posts or self.patches)
+        # A pre-cover journal has no binding and may adopt the original snapshot once.
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("DELETE FROM restore_ids WHERE kind='relationships'")
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(len(self.patches), 1)
+        self.data["albums"][0]["cover_asset_id"] = b
+        self.assertIn("different cover or stack plan", self.apply()[2])
+        self.assertEqual(len(self.patches), 1)
+
+    def test_invalid_relationships_before_upload(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        self.add_album("Bad", [a])
+        self.data["albums"][0]["cover_asset_id"] = b
+        self.assertIn("not an album member", self.apply()[2])
+        self.data["albums"][0]["cover_asset_id"] = a
+        self.data["stacks"] = [dict(id=str(uuid4()), primary_asset_id=a, asset_ids=[a, a, b])]
+        self.assertIn("Invalid or overlapping stack", self.apply()[2])
+        self.assertFalse(self.posts)
+        self.assertFalse(self.state.exists())
 
     def test_full_restore_records_verified_destination_and_upgrades_old_state(self):
         self.data["server"] = "https://source.example/api"
@@ -448,7 +569,9 @@ class RestoreApplyTest(unittest.TestCase):
                 self.assertFalse(self.posts)
         with closing(sqlite3.connect(self.state)) as db:
             self.assertEqual(
-                db.execute("SELECT kind, source, destination FROM restore_ids").fetchall(),
+                db.execute(
+                    "SELECT kind, source, destination FROM restore_ids WHERE kind != 'relationships'"
+                ).fetchall(),
                 [("asset", source, destination)],
             )
 
@@ -496,7 +619,10 @@ class RestoreApplyTest(unittest.TestCase):
                 self.assertFalse(self.albums)
                 with closing(sqlite3.connect(self.state)) as db:
                     self.assertEqual(
-                        db.execute("SELECT COUNT(*) FROM restore_ids").fetchone(), (0,)
+                        db.execute(
+                            "SELECT COUNT(*) FROM restore_ids WHERE kind != 'relationships'"
+                        ).fetchone(),
+                        (0,),
                     )
 
     def test_ambiguous_existing_matches_are_not_adopted(self):
@@ -604,7 +730,12 @@ class RestoreApplyTest(unittest.TestCase):
         self.assertIn("filename", error)
         self.assertEqual(self.posts, ["/api/assets"])
         with closing(sqlite3.connect(self.state)) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM restore_ids").fetchone(), (0,))
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM restore_ids WHERE kind != 'relationships'"
+                ).fetchone(),
+                (0,),
+            )
 
     def test_truncated_write_responses_keep_progress_recoverable(self):
         source = self.add_asset("still.jpg")

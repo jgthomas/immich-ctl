@@ -906,7 +906,7 @@ destination account for a complete recovery test.
 ```
 
 The command checks the archive before contacting the destination. It uploads originals first, including motion
-videos before their Live Photo stills, then creates complete owned albums.
+videos before their Live Photo stills. It then restores stacks and complete owned albums.
 It uses snapshot visibility and preserves recorded filenames and known
 favourites. It verifies destination ownership, reported checksums, filenames,
 visibility, known favourite state, motion links, and exact album membership.
@@ -914,9 +914,25 @@ For capture time it uses the snapshot when available and the sidecar otherwise.
 The modification time comes from the sidecar. Immich may rederive capture
 times from embedded metadata.
 
-Albums deferred by the preview remain deferred during apply. Saved album
-covers and asset stacks are reported as deferred. Immich may choose a
-different album cover even when the restored membership matches exactly.
+**Album covers.** After verifying membership, restore maps each saved cover
+to its destination asset and checks the result in Immich. A saved cover must
+belong to that album. When the snapshot has no cover ID, Immich chooses the
+cover. Albums deferred in preview remain deferred during individual apply.
+
+**Stacks.** Restore recreates each complete stack and verifies its exact
+members and primary asset. A stack with trashed or unselected members is
+deferred as a whole. A partial selection ignores entirely unrelated stacks.
+Invalid primary IDs, duplicate members, overlapping stacks and references
+to missing or foreign assets fail preview. On the destination, an exact
+match can be reused after an interrupted write. Restore stops on conflicting
+stacks so it cannot silently merge them or replace their primary assets.
+
+If a previously verified cover changes or a saved stack disappears or
+changes, investigate before continuing. To add these relationships to an
+older restore, repeat the original commands using the same snapshots and
+state files, first for each account and then for shared albums. Older journals
+without a relationship record accept the plan once. Subsequent runs must
+match that plan, even if it contained no covers or stacks.
 
 To resume, repeat the same command with the **same state file**. It binds the
 plan and mappings to the destination account and checks that saved assets and
@@ -994,9 +1010,13 @@ from the three individual state files. The source server can stay offline.
 ```
 
 Apply checks the destination identities, originals used by shared albums and
-existing albums before sharing. Each contributor adds their own photos and
-videos. The command verifies exact membership and participant roles, leaving
-private albums and partner sharing alone. Run against a quiet destination.
+existing albums before sharing. It checks previously verified covers from
+both the individual and shared journals across the selected albums before
+making new changes. Each contributor adds their own photos and
+videos. After verifying membership and participant roles, the album owner
+sets and verifies the saved cover using the contributor's mapped asset ID.
+The snapshots must agree on the cover. Private albums and partner sharing
+are left alone. Run against a quiet destination.
 Concurrent edits can cause conflicts or expose changes to invited participants.
 
 **Temporary editor access.** If preview identifies a contributing viewer,
