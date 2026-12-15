@@ -3,12 +3,17 @@
 import hashlib
 import json
 import unittest
+from datetime import datetime
 
 from helpers import cli, run, trial, wait_for
+from PIL import Image, TiffImagePlugin
 
 ORIGINAL = "2020-01-02T12:00:00.000Z"
 MODIFIED = "2021-05-06T07:08:09.000Z"
 CORRECTED = "2010-03-12T13:45:00.000Z"
+EMBEDDED = "2018-07-14T08:30:00.000Z"
+CAMERA = "camera.jpg"
+UNDATED = "date.jpg"
 NAMES = [
     "motion.mov",
     "live.jpg",
@@ -16,16 +21,33 @@ NAMES = [
     "same.jpg",
     "hidden.jpg",
     "archived.jpg",
-    "date.jpg",
+    UNDATED,
     "stack.jpg",
     "stack2.jpg",
     "loose.jpg",
+    CAMERA,
 ]
 ALBUMS = [
     ("Empty", "empty", []),
     ("Twins", "first", [1, 2, 3]),
     ("Twins", "second", [2, 5, 6, 7, 8]),
 ]
+
+
+def add_camera_exif(path):
+    # Local time 10:30 at UTC+02:00, 51°30′ north and 0°06′ west.
+    with Image.open(path) as image:
+        exif = Image.Exif()
+        exif[34665] = {36867: "2018:07:14 10:30:00", 36881: "+02:00"}
+        rational = TiffImagePlugin.IFDRational
+        exif[34853] = {
+            1: "N",
+            2: tuple(map(rational, (51, 30, 0))),
+            3: "W",
+            4: tuple(map(rational, (0, 6, 0))),
+        }
+        image.load()
+        image.save(path, exif=exif)
 
 
 class SingleAccount(unittest.TestCase):
@@ -41,7 +63,7 @@ class SingleAccount(unittest.TestCase):
             self.assertIn("1 complete asset stacks", preview)
             dest = start("destination")
             self.assertNotEqual(source.owner, dest.owner)
-            self.assertIn("(10 uploaded)", self.restore(dest))
+            self.assertIn(f"({len(NAMES)} uploaded)", self.restore(dest))
             before = self.verify(dest, "first")
             self.assertIn("(0 uploaded)", self.restore(dest))
             self.assertEqual(before, self.verify(dest, "repeat"))
@@ -66,6 +88,11 @@ class SingleAccount(unittest.TestCase):
                 *options,
                 path,
             )
+            if name == CAMERA:
+                add_camera_exif(path)
+            elif name == UNDATED:
+                with Image.open(path) as image:
+                    self.assertFalse(image.getexif())
             self.files.append(path.read_bytes())
             fields = dict(
                 deviceAssetId=str(i),
@@ -102,7 +129,35 @@ class SingleAccount(unittest.TestCase):
         stack = source.api("stacks", dict(assetIds=self.ids[7:9]))
         self.primary = stack["primaryAssetId"]
 
+    def check_dates(self, server, ids, *, restored):
+        for name in (CAMERA, UNDATED):
+            path = "assets/" + ids[NAMES.index(name)]
+            # Wait for extraction even when the upload timestamp already matches.
+            wait_for(
+                lambda path=path: (
+                    (server.api(path).get("exifInfo") or {}).get("exifImageWidth") == 320
+                ),
+                f"{name} metadata extraction",
+            )
+            asset = server.api(path)
+            exif = asset["exifInfo"]
+            if name == CAMERA:
+                self.assertEqual(asset["fileCreatedAt"], EMBEDDED)
+                self.assertEqual(
+                    datetime.fromisoformat(exif["dateTimeOriginal"]),
+                    datetime.fromisoformat(EMBEDDED),
+                )
+                self.assertAlmostEqual(exif["latitude"], 51.5, places=5)
+                self.assertAlmostEqual(exif["longitude"], -0.1, places=5)
+            else:
+                self.assertEqual(asset["fileCreatedAt"], CORRECTED if restored else ORIGINAL)
+                self.assertIsNone(exif.get("latitude"))
+                self.assertIsNone(exif.get("longitude"))
+
     def export(self, source):
+        self.check_dates(source, self.ids, restored=False)
+        camera = self.ids[NAMES.index(CAMERA)]
+        undated = self.ids[NAMES.index(UNDATED)]
         self.archive = self.work / "archive"
         source.archive(self.archive)
         sidecars = {
@@ -112,9 +167,19 @@ class SingleAccount(unittest.TestCase):
         self.modified = [sidecars[asset_id]["fileModifiedAt"] for asset_id in self.ids]
         self.assertEqual(self.modified, [MODIFIED] * len(NAMES))
         self.assertFalse(sidecars[self.ids[2]]["isFavorite"])
-        self.assertEqual(sidecars[self.ids[6]]["fileCreatedAt"], ORIGINAL)
+        self.assertEqual(sidecars[undated]["fileCreatedAt"], ORIGINAL)
+        self.assertEqual(sidecars[camera]["fileCreatedAt"], EMBEDDED)
+        # Make the supplied upload date conflict with the camera timestamp.
+        camera_path = "assets/" + camera
+        source.api(
+            camera_path, dict(dateTimeOriginal=CORRECTED, latitude=48.8584, longitude=2.2945), "PUT"
+        )
+        wait_for(
+            lambda: source.api(camera_path)["fileCreatedAt"] == CORRECTED, "camera date override"
+        )
+        self.assertAlmostEqual(source.api(camera_path)["exifInfo"]["latitude"], 48.8584, places=5)
         source.api("assets/" + self.ids[2], dict(isFavorite=True), "PUT")
-        date_path = "assets/" + self.ids[6]
+        date_path = "assets/" + undated
         source.api(date_path, dict(dateTimeOriginal=CORRECTED), "PUT")
         wait_for(
             lambda: source.api(date_path)["fileCreatedAt"] == CORRECTED, "corrected capture date"
@@ -123,7 +188,8 @@ class SingleAccount(unittest.TestCase):
         assets = {a["id"]: a for a in data["assets"]}
         self.assertEqual(set(assets), set(self.ids))
         self.assertTrue(assets[self.ids[2]]["is_favorite"])
-        self.assertEqual(assets[self.ids[6]]["file_created_at"], CORRECTED)
+        self.assertEqual(assets[camera]["file_created_at"], CORRECTED)
+        self.assertEqual(assets[undated]["file_created_at"], CORRECTED)
         self.assertEqual(assets[self.ids[1]]["live_photo_video_id"], self.ids[0])
         self.assertCountEqual(
             [(a["description"], a["cover_asset_id"]) for a in data["albums"]],
@@ -159,6 +225,7 @@ class SingleAccount(unittest.TestCase):
         assets = data["assets"]
         self.assertCountEqual([a["checksum"] for a in assets], list(self.by_hash))
         ids = {self.by_hash[a["checksum"]]: a["id"] for a in assets}
+        self.check_dates(dest, ids, restored=True)
         self.check_snapshot_albums(data, ids)
         (stack,) = data["stacks"]
         self.assertEqual(stack["primary_asset_id"], ids[self.ids.index(self.primary)])
@@ -174,7 +241,8 @@ class SingleAccount(unittest.TestCase):
             self.assertIs(a["isFavorite"], i == 2)
             self.assertFalse(a["isTrashed"])
             self.assertEqual(a.get("livePhotoVideoId"), ids[0] if i == 1 else None)
-            self.assertEqual(a["fileCreatedAt"], CORRECTED if i == 6 else ORIGINAL)
+            if name not in (CAMERA, UNDATED):
+                self.assertEqual(a["fileCreatedAt"], ORIGINAL, name)
             self.assertEqual(a["fileModifiedAt"], self.modified[i], name)
             content = dest.api(path + "/original", raw=True)
             self.assertEqual(content, self.files[i], name)

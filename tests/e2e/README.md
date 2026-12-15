@@ -3,7 +3,10 @@
 Run `make test-e2e` from the repository root for both scenarios.
 The suite runs separately from normal discovery, CI and mutation testing.
 
-Use Python 3.11+, FFmpeg, Docker with Compose v2 or newer and stock
+The Make targets use uv to install the locked `e2e` dependency group and run
+the tests in the project environment.
+
+Use uv, Python 3.11+, FFmpeg, Docker with Compose v2 or newer and stock
 `immich-archiver` on PATH (tested with v0.1.10). Start the local Docker daemon
 first. The first run may download the images in docker-compose.yml. The test
 uses Immich v3.4.2 without machine learning, random loopback ports and private
@@ -12,11 +15,15 @@ repository CLIs directly. No account setup or production configuration is needed
 
 ## Single-account recovery (`make test-e2e-single`)
 
-1. Create a synthetic ten-file library with a linked MOV and still, two distinct
+The single-account test uses Pillow to write embedded EXIF and check the
+undated fixture.
+
+1. Create a synthetic eleven-file library with a linked MOV and still, two distinct
    photos named alike, hidden and archived assets, and loose media. Create two
    same-name albums with overlapping membership, an empty album and a stack.
-2. Export originals and sidecars, then favourite a photo and correct another's
-   date. Wait for Immich to update the capture time before taking the snapshot.
+2. Export originals and sidecars, then favourite a photo and edit the dates
+   of two JPEGs. Change the camera JPEG’s location too. Wait for Immich to
+   update the capture times before taking the snapshot.
    This deliberately leaves stale sidecars in the archive. Compare the saved
    album memberships with the fixture using source IDs.
 3. Stop the source before preview and restore. Check the snapshot captured the
@@ -31,8 +38,13 @@ repository CLIs directly. No account setup or production configuration is needed
    stack members and primary asset. Both passes check
    membership via a new destination snapshot and a direct API query.
 
-The synthetic Live Photo exercises Immich's link handling. Camera-specific
-metadata and interrupted writes are outside this scenario.
+Both restore passes wait for Immich to extract metadata before checking the
+two JPEGs. `camera.jpg` must recover its embedded 2018 capture time (including
+the UTC+02:00 offset conversion) and London coordinates despite the source
+edits. `date.jpg` has no EXIF. It must retain the photo’s 2010 capture time
+from the snapshot despite its stale 2020 sidecar, with no GPS location.
+The synthetic Live Photo exercises Immich's link handling. Interrupted writes
+are outside this single-account scenario.
 
 ## Independent three-account recovery (`make test-e2e-multi`)
 
