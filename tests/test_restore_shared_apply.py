@@ -14,6 +14,7 @@ from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_shared import Account, Album, PlannedAlbum, main
 from immich_ctl.restore_shared_apply import add_assets, apply_shared
+from tests.restore_faults import full_at
 
 
 def uid():
@@ -173,6 +174,33 @@ class SharedApplyTests(unittest.TestCase):
                 self.users, self.plan, self.state, allow, adopt, retry, confirm_viewer=confirm
             )
 
+    def test_disk_full_saving_and_clearing_temporary_editor_access(self):
+        with full_at("INSERT ON restore_ids WHEN NEW.kind='temporary-owner'", shared=True):
+            with self.assertRaisesRegex(ValueError, "database or disk is full"):
+                self.apply()
+        self.assertEqual(self.roles[self.viewer], "viewer")
+        self.assertFalse(self.pending_grants())
+        self.assertFalse(self.members)
+        self.assertFalse(any(body.get("role") == "editor" for _, _, _, body in self.writes))
+        with full_at("DELETE ON restore_ids WHEN OLD.kind='temporary-owner'", shared=True):
+            with self.assertRaisesRegex(ValidationError, "temporary editor"):
+                self.apply()
+        self.assertEqual(self.members, {self.new})
+        self.assertEqual(self.roles[self.viewer], "viewer")
+        self.assertEqual(self.pending_grants(), [(self.target, self.viewer)])
+        with closing(sqlite3.connect(self.state)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT source FROM restore_ids WHERE kind='temporary-owner'"
+                ).fetchall(),
+                [(self.target,)],
+            )
+        self.writes.clear()
+        self.apply(confirm=[self.target, self.viewer])
+        self.assertFalse(self.pending_grants())
+        self.apply(False)
+        self.assertFalse(self.writes)
+
     def test_contributor_cover_set_after_membership_and_cleanup(self):
         self.plan[self.source].album.cover = self.old
         self.apply()
@@ -318,6 +346,35 @@ class SharedApplyTests(unittest.TestCase):
                         "INSERT OR REPLACE INTO restore_ids VALUES ('verified',?,?)",
                         (self.source, self.target),
                     )
+        self.assertFalse(self.writes)
+
+    def test_shared_journal_refuses_damaged_rows_even_outside_selection(self):
+        self.apply()
+        self.writes.clear()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE restore_ids SET destination=? WHERE kind='verified'", (uid(),))
+        with self.assertRaisesRegex(ValidationError, "Verified album mapping changed"):
+            apply_shared(self.users, self.plan, self.state, False, None, None, selection=set())
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE restore_ids SET kind='unknown' WHERE kind='verified'")
+        with self.assertRaisesRegex(ValidationError, "Unexpected shared album state"):
+            self.apply()
+        self.assertFalse(self.writes)
+
+    def test_case_only_duplicate_outside_selected_albums_blocks_apply(self):
+        self.apply()
+        self.writes.clear()
+        other = uid()
+        self.plan[other] = self.plan[self.source]
+        # A destination already claimed by the individual restore.
+        existing = "abcdef01-0000-4000-8000-000000000000"
+        self.users[self.a].albums[uid()] = existing
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("INSERT INTO restore_ids VALUES ('album', ?, ?)", (other, existing.upper()))
+        with self.assertRaisesRegex(ValidationError, "Invalid shared album mapping"):
+            apply_shared(
+                self.users, self.plan, self.state, False, None, None, selection={self.source}
+            )
         self.assertFalse(self.writes)
 
     def test_duplicate_title_does_not_allow_duplicate_destination_id(self):

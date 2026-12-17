@@ -290,10 +290,12 @@ def apply_shared(
             raise ValidationError("Unexpected shared album state.")
         known = {target for user in users.values() for target in user.albums.values()}
         for old, new in saved.items():
+            if new is not None and asset_id(new) != new:
+                raise ValidationError("Invalid shared album mapping. Expected a canonical UUID.")
             if plan[old].existing or new in known:
                 raise ValidationError("Destination album already mapped.")
-            if new:
-                known.add(asset_id(new))
+            if new is not None:
+                known.add(new)
         targets = {old: item.existing or saved.get(old) for old, item in plan.items()}
         if any(not target or targets.get(old) != target for old, target in covers.items()):
             raise ValidationError("Shared cover mapping differs from its album.")
@@ -328,6 +330,11 @@ def apply_shared(
         if confirm_viewer is not None:
             print("Viewer access verified. Resume shared restore without --confirm-viewer.")
             return
+        if any(not target or targets[old] != target for old, target in done.items()):
+            raise ValidationError("Verified album mapping changed.")
+        kinds = {row[0] for row in db.execute("SELECT DISTINCT kind FROM restore_ids")}
+        if kinds - {"album", "cover", "verified"}:
+            raise ValidationError("Unexpected shared album state.")
         if selection is not None:
             plan = {old: item for old, item in plan.items() if old in selection}
         clients = connect(users)
@@ -338,8 +345,6 @@ def apply_shared(
             owner = item.album.owner
             target = targets[old]
             members: set[str] = set()
-            if old in done and (not target or done[old] != target):
-                raise ValidationError("Verified album mapping changed.")
             if target:
                 participants, members = inspect_album(
                     clients[owner],

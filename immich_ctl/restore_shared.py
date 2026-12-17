@@ -17,7 +17,7 @@ from immich_ctl.album import asset_id
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore import by_id
-from immich_ctl.restore_apply import completion_digest, mapped_ids
+from immich_ctl.restore_apply import check_integrity, completion_digest, mapped_ids
 from immich_ctl.restore_relationships import active_album, album_cover
 from immich_ctl.restore_shared_apply import apply_shared, recover_pending
 
@@ -63,6 +63,7 @@ def read_account(label: str, snapshot: Path, state: Path) -> Account:
     ):
         fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         db.execute("BEGIN")
+        check_integrity(db)
         try:
             ((server, owner, digest),) = db.execute(
                 "SELECT server, owner, digest FROM restore_complete"

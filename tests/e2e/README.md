@@ -34,7 +34,10 @@ undated fixture.
    against the fixtures and decode them with FFmpeg. Check ownership, names,
    visibility, favourites, capture times, sidecar modification times, motion
    linkage and exact album membership.
-5. Repeat with the same SQLite file. Require zero reported uploads and unchanged
+5. Delete the empty album's mapping from a copy of the completed journal.
+   The copy must pass SQLite's structural check, fail restore verification and
+   leave the destination unchanged.
+6. Repeat with the original SQLite file. Require zero reported uploads and unchanged
    asset, album and stack IDs. Recheck the selected cover on each album,
    stack members and primary asset. Both passes check
    membership via a new destination snapshot and a direct API query.
@@ -71,6 +74,12 @@ runs the CLI while the server is unavailable. The attempt must leave the three
 saved mappings intact and the journal incomplete. The test brings Immich back
 on the same loopback port with its database and media intact. Recovery must
 rediscover the fourth original without uploading it again.
+
+Immediately before the Live Photo still upload, the test installs a SQLite
+trigger that rejects the next asset mapping. Immich accepts the still while
+the local write fails. The test checks the journal remains incomplete with
+the previous mappings intact, removes the trigger and verifies that resume
+keeps the accepted ID without repeating the upload.
 
 The final resume and a further repeat use the ordinary CLI. Both must report
 zero uploads and preserve all asset, stack and album IDs, original bytes,

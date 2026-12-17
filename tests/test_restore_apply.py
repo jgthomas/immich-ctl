@@ -17,8 +17,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from immich_ctl.restore import main
-from immich_ctl.restore_apply import RestoreClient, Upload
+from immich_ctl.restore_apply import RestoreClient, Upload, completion_digest
 from immich_ctl.restore_shared import read_account
+from tests.restore_faults import full_at
 
 
 class UploadStreamTest(unittest.TestCase):
@@ -328,6 +329,231 @@ class RestoreApplyTest(unittest.TestCase):
             )
         return code, out.getvalue(), err.getvalue()
 
+    def test_broken_archive_stops_before_any_destination_write(self):
+        self.add_asset("photo.jpg")
+        sidecar = self.archive / "photo.jpg.json"
+        original = json.loads(sidecar.read_text())
+        for bad in ('{"id":', json.dumps(dict(original, ownerId=str(uuid4())))):
+            sidecar.write_text(bad)
+            self.assertEqual(self.apply()[0], 1)
+        sidecar.write_text(json.dumps(original))
+        self.snapshot.write_text('{"assets":[')
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                main(
+                    [
+                        "--archive",
+                        str(self.archive),
+                        "--snapshot",
+                        str(self.snapshot),
+                        "--apply",
+                        "--config",
+                        str(self.config),
+                        "--state",
+                        str(self.state),
+                    ]
+                ),
+                1,
+            )
+        self.assertIn("Cannot plan restore", err.getvalue())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.posts)
+
+    def test_original_changed_or_removed_after_preview(self):
+        self.add_asset("photo.jpg")
+        path = self.archive / "photo.jpg"
+        upload = RestoreClient.upload
+        for remove in (False, True):
+
+            def change(client, original, motion, remove=remove):
+                if remove:
+                    path.unlink()
+                else:
+                    path.write_bytes(b"changed")
+                return upload(client, original, motion)
+
+            path.write_bytes(b"photo.jpg")
+            with patch.object(RestoreClient, "upload", change):
+                code, _, error = self.apply()
+            self.assertEqual(code, 1)
+            self.assertIn("photo.jpg" if remove else "Original changed after preview", error)
+            self.assertEqual(self.incomplete_assets(), {})
+            self.assertFalse(self.posts)
+
+    def test_bad_journals_are_never_initialised_or_replaced(self):
+        self.add_asset("photo.jpg")
+        for data in (b"", b"not a database", b"SQLite format 3\x00" + bytes(90)):
+            self.state.write_bytes(data)
+            self.assertEqual(self.apply()[0], 1)
+            self.assertEqual(self.state.read_bytes(), data)
+        self.state.unlink()
+        with closing(sqlite3.connect(self.state)) as db:
+            db.execute("CREATE TABLE unrelated (data TEXT)")
+        self.assertIn("not an immich-restore state file", self.apply()[2])
+        self.assertFalse(self.posts)
+
+    def test_quick_check_rejects_a_readable_but_invalid_database(self):
+        self.add_asset("photo.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        self.posts.clear()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("ALTER TABLE restore_ids ADD COLUMN valid INTEGER CHECK (valid=1)")
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("UPDATE restore_ids SET valid=0")
+        self.assertIn("failed SQLite integrity checks", self.apply()[2])
+        self.assertFalse(self.posts)
+
+    def test_missing_relationship_binding_cannot_hide_saved_cover_or_stack(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        self.add_album("Example", [a, b])
+        self.data["albums"][0]["cover_asset_id"] = a
+        stack = str(uuid4())
+        self.data["stacks"] = [dict(id=stack, primary_asset_id=a, asset_ids=[a, b])]
+        self.assertEqual(self.apply()[0], 0)
+        self.posts.clear()
+        self.patches.clear()
+        valid = self.state.read_bytes()
+        for kind in ("cover", "stack"):
+            self.state.write_bytes(valid)
+            with closing(sqlite3.connect(self.state)) as db, db:
+                db.execute("DELETE FROM restore_complete")
+                db.execute("DELETE FROM restore_ids WHERE kind NOT IN ('album','asset',?)", (kind,))
+            self.assertIn("Missing relationship plan", self.apply()[2])
+        self.assertFalse(self.posts or self.patches)
+
+    def test_missing_state_directory_or_unwritable_file_stops_upload(self):
+        self.add_asset("photo.jpg")
+        with patch("immich_ctl.restore_apply.os.open", side_effect=PermissionError("read only")):
+            self.assertIn("read only", self.apply()[2])
+        self.state = self.root / "missing" / "restore.sqlite"
+        self.assertEqual(self.apply()[0], 1)
+        self.assertFalse(self.posts)
+
+    def test_completed_journal_damage_blocks_resume_without_changing_it(self):
+        asset = self.add_asset("photo.jpg")
+        self.add_album("Album", [asset])
+        self.assertEqual(self.apply()[0], 0)
+        self.posts.clear()
+        valid = self.state.read_bytes()
+        for sql in (
+            "DELETE FROM restore_ids WHERE kind='album'",
+            "DELETE FROM restore_ids WHERE kind='asset'",
+            "DELETE FROM restore_ids WHERE kind='snapshot'",
+            "DELETE FROM restore_identity",
+            "DELETE FROM restore_complete",
+            "UPDATE restore_complete SET digest='invalid'",
+            "UPDATE restore_complete SET owner='other'",
+            "UPDATE restore_complete SET server='other'",
+            "INSERT INTO restore_complete SELECT * FROM restore_complete",
+        ):
+            with self.subTest(sql=sql):
+                self.state.write_bytes(valid)
+                with closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute(sql)
+                damaged = self.state.read_bytes()
+                code, _, error = self.apply()
+                self.assertEqual(code, 1, error)
+                self.assertIn("state", error)
+                self.assertEqual(self.state.read_bytes(), damaged)
+                self.assertFalse(self.posts)
+        self.state.write_bytes(valid)
+        self.assertEqual(self.apply()[0], 0)
+        self.assertFalse(self.posts)
+
+    def test_legacy_completion_digest_checked_before_upgrade(self):
+        self.add_asset("photo.jpg")
+        self.assertEqual(self.apply()[0], 0)
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("DELETE FROM restore_ids WHERE kind='snapshot'")
+            server, owner = db.execute("SELECT server,owner FROM restore_complete").fetchone()
+            digest = completion_digest(
+                db, server, owner, hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
+            )
+            db.execute("UPDATE restore_complete SET digest=?", (digest,))
+        self.posts.clear()
+        self.data["unused"] = "changed"
+        self.assertIn("original snapshot", self.apply()[2])
+        del self.data["unused"]
+        self.assertEqual(self.apply()[0], 0)
+        self.data["unused"] = "changed"
+        self.assertEqual(self.apply()[0], 0)
+        self.assertFalse(self.posts)
+
+    def test_invalid_incomplete_mappings_block_writes(self):
+        asset = self.add_asset("photo.jpg")
+        album = self.add_album("Album", [asset])
+        self.data["albums"][0]["cover_asset_id"] = asset
+        self.upload_failure = 403
+        self.assertEqual(self.apply()[0], 1)
+        self.upload_failure = None
+        self.posts.clear()
+        for kind, source, target in [
+            ("asset", asset, None),
+            ("album", album, "broken"),
+            ("album", str(uuid4()), None),
+            ("stack", str(uuid4()), str(uuid4())),
+            ("cover", album, str(uuid4())),
+            ("bogus", asset, str(uuid4())),
+        ]:
+            with self.subTest(kind=kind, source=source):
+                with closing(sqlite3.connect(self.state)) as db, db:
+                    db.execute("DELETE FROM restore_ids WHERE kind != 'relationships'")
+                    db.execute("INSERT INTO restore_ids VALUES (?, ?, ?)", (kind, source, target))
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                if kind in ("stack", "bogus") or source not in (asset, album):
+                    self.assertIn("Unexpected mapping in restore state", error)
+                elif kind != "album":
+                    self.assertIn(f"Invalid {kind} mapping in restore state", error)
+                self.assertFalse(self.posts)
+
+    def test_pending_album_does_not_mask_later_damage(self):
+        first = self.add_album("One", [])
+        second = self.add_album("Two", [])
+        self.reject_album = True
+        self.assertEqual(self.apply()[0], 1)
+        self.posts.clear()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("INSERT INTO restore_ids VALUES ('unknown',?,NULL)", (second,))
+        self.assertIn("Unexpected mapping", self.apply("--retry-pending-album", first)[2])
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE restore_ids SET kind='album' WHERE kind='unknown'")
+        self.assertIn("Multiple pending albums", self.apply("--retry-pending-album", first)[2])
+        self.assertFalse(self.posts)
+
+    def test_full_disk_after_upload_stack_cover_and_completion(self):
+        a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
+        self.add_album("Album", [a, b])
+        self.data["albums"][0]["cover_asset_id"] = a
+        self.data["stacks"] = [dict(id=str(uuid4()), primary_asset_id=b, asset_ids=[a, b])]
+        for operation, count in [
+            ("INSERT ON restore_ids WHEN NEW.kind='asset'", 0),
+            ("INSERT ON restore_ids WHEN NEW.kind='stack'", 2),
+            ("INSERT ON restore_ids WHEN NEW.kind='cover'", 2),
+            ("INSERT ON restore_complete", 2),
+        ]:
+            with self.subTest(operation=operation), full_at(operation):
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn("database or disk is full", error)
+                self.assertEqual(len(self.incomplete_assets()), count)
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts, ["/api/assets", "/api/assets", "/api/stacks", "/api/albums"])
+        self.assertEqual(len(self.patches), 1)
+
+    def test_full_disk_before_and_after_album_creation(self):
+        self.add_album("Album", [])
+        with full_at("INSERT ON restore_ids WHEN NEW.kind='album' AND NEW.destination IS NULL"):
+            self.assertIn("database or disk is full", self.apply()[2])
+        self.assertFalse(self.posts)
+        with full_at("INSERT ON restore_ids WHEN NEW.kind='album' AND NEW.destination IS NOT NULL"):
+            self.assertIn("database or disk is full", self.apply()[2])
+        self.assertEqual(self.incomplete_assets(), {})
+        self.assertIn("Creation outcome unknown", self.apply()[2])
+        (target,) = self.albums
+        self.assertEqual(self.apply("--adopt-album", target)[0], 0)
+        self.assertEqual(self.posts, ["/api/albums"])
+
     def test_recover_lost_stack_and_cover_responses(self):
         a, b = self.add_asset("a.jpg"), self.add_asset("b.jpg")
         old = str(uuid4())
@@ -403,7 +629,8 @@ class RestoreApplyTest(unittest.TestCase):
         self.assertFalse(self.posts or self.patches)
         # A pre-cover journal has no binding and may adopt the original snapshot once.
         with closing(sqlite3.connect(self.state)) as db, db:
-            db.execute("DELETE FROM restore_ids WHERE kind='relationships'")
+            db.execute("DELETE FROM restore_ids WHERE kind IN ('relationships', 'snapshot')")
+            db.execute("DELETE FROM restore_complete")
         self.assertEqual(self.apply()[0], 0)
         self.assertEqual(len(self.patches), 1)
         self.data["albums"][0]["cover_asset_id"] = b
@@ -427,6 +654,7 @@ class RestoreApplyTest(unittest.TestCase):
         album = self.add_album("Example", [source])
         self.assertEqual(self.apply()[0], 0)
         with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("DELETE FROM restore_ids WHERE kind='snapshot'")
             db.execute("DROP TABLE restore_complete")
         with self.assertRaisesRegex(ValueError, "completed full restore"):
             read_account("A", self.snapshot, self.state)
@@ -441,6 +669,29 @@ class RestoreApplyTest(unittest.TestCase):
         self.assertEqual(self.apply()[0], 1)
         with self.assertRaisesRegex(ValueError, "completed full restore"):
             read_account("A", self.snapshot, self.state)
+
+    def test_incomplete_legacy_journal_cannot_merge_identical_albums(self):
+        first = self.add_album("Same", [])
+        second = self.add_album("Same", [])
+        self.lose_album = True
+        self.assertEqual(self.apply()[0], 1)
+        (target,) = self.albums
+        self.posts.clear()
+        with closing(sqlite3.connect(self.state)) as db, db:
+            # Older journals had no uniqueness constraint on the destination.
+            db.execute("DROP TABLE restore_ids")
+            db.execute(
+                "CREATE TABLE restore_ids (kind TEXT, source TEXT, destination TEXT, PRIMARY KEY(kind,source))"
+            )
+            db.executemany(
+                "INSERT INTO restore_ids VALUES ('album', ?, ?)",
+                [(first, target), (second, target)],
+            )
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Duplicate destination album", error)
+        self.assertEqual(self.incomplete_assets(), {})
+        self.assertFalse(self.posts or self.patches)
 
     def test_resume_accepts_v1_identity_regardless_of_album_order(self):
         first = self.add_album("First", [])

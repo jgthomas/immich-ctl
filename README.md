@@ -946,6 +946,22 @@ albums still match. Keep that file after a successful run if you may repeat
 the restore. A new state file represents a new run and can create new albums
 even when names match those already on the destination.
 
+For a new restore, choose a path that does not exist. Let the command create
+the SQLite file. Both restore commands reject empty files and check existing
+journals for SQLite corruption. Individual restore also checks completed
+mappings against the saved completion digest before resuming. Older completed
+journals need the exact original snapshot for their first verification.
+
+If a journal check fails, keep the file and check the snapshot, destination
+and state paths. Investigate before proceeding. A lost file or a missing row
+in a partially completed journal can be indistinguishable from work that
+has never started. Do not delete the journal to bypass an error.
+
+If a progress write fails, fix the storage problem and resume with the same
+journal. Immich may already have accepted the change. Check any outstanding
+temporary editor access immediately. For an uncertain album creation, use
+the recovery options below.
+
 Temporary connection failures, truncated HTTP responses and HTTP 429,
 500, 502, 503 or 504 on reads get up to three attempts. Uploads and other
 writes are sent once. For HTTP 401 or 403, check the destination credentials

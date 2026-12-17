@@ -155,12 +155,23 @@ class RestoreClient(AlbumClient):
             ) from None
 
 
+def check_integrity(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+        raise ValueError("Restore state failed SQLite integrity checks.")
+
+
 @contextmanager
 def open_state(path: Path, identity: str, legacy_identity: str) -> Iterator[sqlite3.Connection]:
     # Keep an exclusive advisory lock across commits and network requests.
     if path.resolve() != path:
         raise ValueError("Restore state must have no symlink components.")
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        new = True
+    except FileExistsError:
+        descriptor = os.open(path, flags)
+        new = False
     try:
         if not path.is_file() or os.fstat(descriptor).st_nlink != 1:
             raise ValueError("Restore state must be a private regular file with no hard links.")
@@ -168,12 +179,16 @@ def open_state(path: Path, identity: str, legacy_identity: str) -> Iterator[sqli
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another restore is using this state file.") from None
+        if not new and not os.fstat(descriptor).st_size:
+            raise ValueError("Existing restore state is empty. Check the journal before resuming.")
         with closing(sqlite3.connect(path)) as db:
+            if not new:
+                check_integrity(db)
             tables = {
                 name
                 for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
-            if tables and tables - {"restore_complete"} != {"restore_identity", "restore_ids"}:
+            if not new and tables - {"restore_complete"} != {"restore_identity", "restore_ids"}:
                 raise ValueError("Existing SQLite file is not an immich-restore state file.")
             os.fchmod(descriptor, 0o600)
             with db:
@@ -183,11 +198,9 @@ def open_state(path: Path, identity: str, legacy_identity: str) -> Iterator[sqli
                 )
                 db.execute("CREATE TABLE IF NOT EXISTS restore_identity (id TEXT NOT NULL)")
                 saved = db.execute("SELECT id FROM restore_identity").fetchall()
-                if not saved:
+                if new:
                     db.execute("INSERT INTO restore_identity VALUES (?)", (identity,))
-                elif saved == [(legacy_identity,)] and legacy_identity != identity:
-                    db.execute("UPDATE restore_identity SET id = ?", (identity,))
-                elif saved != [(identity,)]:
+                elif saved not in ([(identity,)], [(legacy_identity,)]):
                     raise ValueError("Restore state belongs to a different plan or destination.")
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS restore_ids (kind TEXT NOT NULL, source TEXT NOT NULL,"
@@ -299,6 +312,8 @@ def check_album_recovery(
         if adopt is not None or retry is not None:
             raise ValidationError("There is no pending album creation to resolve.")
         return None
+    if len(pending) != 1:
+        raise ValidationError("Multiple pending albums in restore state.")
     (identity,) = pending
     if adopt is None and retry != identity:
         raise ValidationError(
@@ -378,6 +393,56 @@ def completion_digest(
     return digest.hexdigest()
 
 
+def check_progress(
+    db: sqlite3.Connection,
+    plan: "RestorePlan",
+    server: str,
+    owner: str,
+    albums: dict[str, str | None],
+) -> None:
+    completed = db.execute("SELECT server, owner, digest FROM restore_complete").fetchall()
+    snapshot = mapped_ids(db, "snapshot")
+    if completed:
+        # New journals retain the original hash so equivalent, reordered plans
+        # can be resumed. Older journals need the original snapshot once.
+        original = snapshot.get("sha256", plan.snapshot_digest)
+        if not original or completed != [
+            (server, owner, completion_digest(db, server, owner, original))
+        ]:
+            raise ValidationError(
+                "Completed restore state is inconsistent. Check the journal and original snapshot."
+            )
+    elif snapshot:
+        raise ValidationError("Restore state is missing its completion record.")
+
+    # Legacy journals lack the unique constraint on (kind, destination).
+    destinations = [target for target in albums.values() if target is not None]
+    if len(set(destinations)) != len(destinations):
+        raise ValidationError("Duplicate destination album in restore state.")
+
+    allowed: dict[str, dict[str, Any]] = {
+        "asset": plan.uploads,
+        "album": plan.albums,
+        "stack": plan.stacks,
+        "cover": plan.covers,
+    }
+    for kind, source, target in db.execute("SELECT kind, source, destination FROM restore_ids"):
+        if kind in ("relationships", "snapshot"):
+            continue
+        if kind not in allowed or source not in allowed[kind]:
+            raise ValidationError("Unexpected mapping in restore state.")
+        if kind == "album" and target is None:
+            continue
+        if (
+            not target
+            or asset_id(target) != target
+            or (kind == "cover" and albums.get(source) != target)
+        ):
+            raise ValidationError(f"Invalid {kind} mapping in restore state.")
+    if not mapped_ids(db, "relationships") and (mapped_ids(db, "stack") or mapped_ids(db, "cover")):
+        raise ValidationError("Missing relationship plan in restore state.")
+
+
 def apply_restore(
     plan: "RestorePlan",
     config: Path,
@@ -421,9 +486,8 @@ def apply_restore(
                 ).encode()
             ).hexdigest()
 
-        with open_state(
-            state, plan_identity(include_favorites=True), plan_identity(include_favorites=False)
-        ) as db:
+        identity = plan_identity(include_favorites=True)
+        with open_state(state, identity, plan_identity(include_favorites=False)) as db:
             relationships = hashlib.sha256(
                 json.dumps([plan.covers, plan.stacks], sort_keys=True).encode()
             ).hexdigest()
@@ -431,9 +495,12 @@ def apply_restore(
             if binding and binding != {"plan": relationships}:
                 raise ValidationError("Restore state belongs to a different cover or stack plan.")
             saved_albums = mapped_ids(db, "album")
+            check_progress(db, plan, server, owner, saved_albums)
             pending = check_album_recovery(saved_albums, adopt, retry)
             with db:
+                db.execute("UPDATE restore_identity SET id = ?", (identity,))
                 db.execute("DELETE FROM restore_complete")
+                db.execute("DELETE FROM restore_ids WHERE kind='snapshot'")
             if not binding:
                 record(db, "relationships", "plan", relationships)
             mapping = restore_originals(plan, uploads, client, owner, db)
@@ -446,8 +513,12 @@ def apply_restore(
                 print(f"Verified {len(stacks)} destination stacks.")
             restore_albums(plan, client, owner, db, mapping, saved_albums, pending, adopt)
             if plan.snapshot_digest is not None:
-                digest = completion_digest(db, server, owner, plan.snapshot_digest)
                 with db:
+                    db.execute(
+                        "INSERT INTO restore_ids VALUES ('snapshot', 'sha256', ?)",
+                        (plan.snapshot_digest,),
+                    )
+                    digest = completion_digest(db, server, owner, plan.snapshot_digest)
                     db.execute(
                         "INSERT INTO restore_complete VALUES (?, ?, ?)", (server, owner, digest)
                     )

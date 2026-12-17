@@ -68,6 +68,37 @@ class SingleAccount(unittest.TestCase):
             self.assertNotEqual(source.owner, dest.owner)
             self.assertIn(f"({len(NAMES)} uploaded)", self.restore(dest))
             before = self.verify(dest, "first")
+            # Damage only a copy. A valid SQLite file can still have a lost album mapping.
+            damaged = self.work / "damaged.sqlite"
+            with (
+                closing(sqlite3.connect(self.work / "restore.sqlite")) as original,
+                closing(sqlite3.connect(damaged)) as copy,
+            ):
+                original.backup(copy)
+                with copy:
+                    deleted = copy.execute(
+                        "DELETE FROM restore_ids WHERE kind='album' AND destination=?",
+                        (before[1]["empty"],),
+                    )
+                    self.assertEqual(deleted.rowcount, 1)
+                self.assertEqual(copy.execute("PRAGMA quick_check").fetchone(), ("ok",))
+            error = run(
+                self.work,
+                sys.executable,
+                ROOT / "immich-restore",
+                "--archive",
+                self.archive,
+                "--snapshot",
+                self.snapshot,
+                "--apply",
+                "--config",
+                dest.config,
+                "--state",
+                damaged,
+                expected=1,
+            )
+            self.assertIn("Completed restore state is inconsistent", error)
+            self.assertEqual(before, self.verify(dest, "after-damage"))
             self.assertIn("(0 uploaded)", self.restore(dest))
             self.assertEqual(before, self.verify(dest, "repeat"))
 
@@ -151,6 +182,20 @@ class SingleAccount(unittest.TestCase):
         saved, _ = crash("before-still")
         self.assertIn(self.ids[0], saved["asset"])
         self.assertNotIn(self.ids[1], saved["asset"])
+        # Reject the next local mapping after Immich accepts the still.
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("""CREATE TRIGGER fail_asset BEFORE INSERT ON restore_ids
+                       WHEN NEW.kind='asset' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END""")
+        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        self.assertIn("simulated write failure", error)
+        self.assertEqual(journal(), saved)
+        _, accepted = dest.snapshot("after-write-failure")
+        self.assertCountEqual([a["checksum"] for a in accepted["assets"]], list(self.by_hash))
+        previous.update(
+            {self.ids[self.by_hash[a["checksum"]]]: a["id"] for a in accepted["assets"]}
+        )
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("DROP TRIGGER fail_asset")
         saved, data = crash("stack")
         self.assertEqual(set(saved["asset"]), set(self.ids))
         self.assertEqual(saved["stack"], {})
