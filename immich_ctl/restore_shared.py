@@ -18,7 +18,7 @@ from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore import by_id
 from immich_ctl.restore_apply import completion_digest, mapped_ids
-from immich_ctl.restore_relationships import album_cover
+from immich_ctl.restore_relationships import active_album, album_cover
 from immich_ctl.restore_shared_apply import apply_shared, recover_pending
 
 
@@ -205,9 +205,12 @@ def preview(
             if records.setdefault(identity, album) != album or user.source not in album.roles:
                 raise ValueError(f"Conflicting snapshots for album {identity}.")
 
+    trashed_ids = {key for key, flag in trash.items() if flag}
     blocked = created = reused = 0
     selected = set()
     for identity, album in sorted(records.items()):
+        members, album.cover, notice = active_album(sorted(album.members), album.cover, trashed_ids)
+        album.members = set(members)
         owner = users.get(album.owner)
         foreign = {m for m in album.members if owners.get(m) != album.owner}
         if len(album.roles) == 1 and not foreign:
@@ -216,6 +219,8 @@ def preview(
         if include:
             selected.add(identity)
             print(f"Album {album.title!r} ({identity})")
+            if notice:
+                print(f"  Note: {notice}")
         problems = []
         for participant in sorted(album.roles):
             if participant not in users:
@@ -223,14 +228,14 @@ def preview(
             elif identity not in users[participant].snapshots:
                 problems.append(f"missing album in {users[participant].label}")
         contributions: dict[str, list[tuple[str, str]]] = {}
-        for member in sorted(album.members):
+        for member in members:
             contributor = owners.get(member)
             if contributor is None or contributor not in album.roles:
                 problems.append(f"unknown or non-participant owner for {member}")
             elif contributor in users:
                 target = users[contributor].assets.get(member)
                 if target is None:
-                    problems.append(f"unavailable or trashed asset {member}")
+                    problems.append(f"unavailable asset {member}")
                 else:
                     contributions.setdefault(contributor, []).append((member, target))
         existing = owner.albums.get(identity) if owner else None

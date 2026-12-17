@@ -3,7 +3,13 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from immich_ctl.folder_validate import ValidationError
-from immich_ctl.restore_relationships import album_cover, ensure_cover, plan_stacks, restore_stacks
+from immich_ctl.restore_relationships import (
+    active_album,
+    album_cover,
+    ensure_cover,
+    plan_stacks,
+    restore_stacks,
+)
 
 
 def uid():
@@ -17,6 +23,16 @@ class RelationshipTests(unittest.TestCase):
         self.old, self.new = uid(), uid()
         self.plan = {self.old: [self.a, self.b]}
         self.mapping = {self.a: self.c, self.b: self.d}
+
+    def test_trashed_cover_is_unset_and_active_order_is_preserved(self):
+        self.assertEqual(
+            active_album([self.c, self.a, self.b], self.a, {self.a}),
+            (
+                [self.c, self.b],
+                None,
+                "Excluded 1 trashed album member. The saved cover is in trash.",
+            ),
+        )
 
     def test_cover_validation(self):
         self.assertIsNone(album_cover({}, set()))

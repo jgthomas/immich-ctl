@@ -335,11 +335,56 @@ class SharedTests(unittest.TestCase):
                 )
                 self.assertIn(f"Conflicting trash status for {self.y}", self.preview())
 
+    def test_trashed_viewer_contribution_reuses_owner_album(self):
+        self.assets[1]["is_trashed"] = True
+        self.albums[0]["cover_asset_id"] = self.y
+        self.albums[1]["asset_ids"] = [self.y]
+        target = uid()
+        self.write(
+            0,
+            rows=[
+                ("asset", self.x, self.target[0]),
+                ("album", self.mixed, target),
+                ("album", self.empty, self.saved),
+            ],
+        )
+        self.write(1, rows=[])
+        output = self.preview(0)
+        self.assertIn(f"Reuse {target} as A (1 members)", output)
+        self.assertIn(f"Reuse {self.saved} as A (0 members)", output)
+        self.assertEqual(output.count("Note: Excluded 1 trashed album member."), 2)
+        self.assertEqual(output.count("The saved cover is in trash."), 1)
+        self.assertNotIn("Restore cover", output)
+        self.assertNotIn("temporary editor needed", output)
+
+    def test_active_contributor_missing_mapping_is_blocked(self):
+        self.write(1, assets=[], rows=[])
+        self.assertIn(f"  Blocked: unavailable asset {self.y}\n", self.preview())
+
+    def test_selection_after_both_blocked_and_ready_albums(self):
+        blocked, ready, selected = sorted([uid(), uid(), uid()])
+        self.albums = [
+            dict(self.albums[0], id=blocked, asset_ids=[uid()]),
+            dict(self.albums[0], id=ready),
+            dict(self.albums[0], id=selected),
+        ]
+        self.write(0, rows=[("asset", self.x, self.target[0])])
+        self.write(1)
+        args = ["--config", str(self.config), "--album-id", selected]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(args), 0)
+        self.assertIn(f"({selected})", output.getvalue())
+        self.assertNotIn(ready, output.getvalue())
+        self.assertNotIn(blocked, output.getvalue())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(main([*args, "--album-id", ready, "--album-id", self.empty]), 1)
+        self.assertIn(f"Unknown or private source album: {self.empty}", error.getvalue())
+
     def test_blockers(self):
         self.assets[1]["is_trashed"] = True
         self.write(0)
         self.write(1, rows=[])
-        self.assertIn("trashed asset", self.preview())
+        self.assertIn("unexpected individual album mapping", self.preview())
         self.albums[0]["users"].append(dict(user_id=uid(), role="editor"))
         self.write(0)
         self.write(1, rows=[])

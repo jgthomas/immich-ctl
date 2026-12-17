@@ -264,6 +264,12 @@ class RestoreValidationTest(unittest.TestCase):
         self.assertIn(f"unavailable members: {unknown}", messages)
         self.assertNotIn("Foreign album", messages)
 
+    def test_preview_identifies_unusable_inputs(self):
+        self.data = []
+        self.assertIn("Expected a snapshot object.", self.cli()[2])
+        self.archive = self.archive / "missing"
+        self.assertIn(f"Archive directory does not exist: {self.archive}", self.cli()[2])
+
     def test_rejects_unsupported_snapshot_and_invalid_selections(self):
         foreign, _, _ = self.add_asset("foreign.jpg", owner_id=self.partner)
         trashed, _, _ = self.add_asset("trashed.jpg", is_trashed=True)
@@ -332,13 +338,35 @@ class RestoreValidationTest(unittest.TestCase):
         trashed, original, sidecar = self.add_asset("trash.jpg", is_trashed=True)
         original.unlink()
         sidecar.unlink()
-        self.add_album("Active and trashed", [active, trashed], self.owner)
-        self.add_album("Trash only", [trashed], self.owner)
+        mixed = self.add_album("Active and trashed", [active, trashed], self.owner)
+        self.data["albums"][-1]["cover_asset_id"] = active
+        empty = self.add_album("Trash only", [trashed], self.owner)
+        self.data["albums"][-1]["cover_asset_id"] = trashed
+        plan = self.plan()
+        self.assertEqual(
+            plan.albums, {mixed: ("Active and trashed", [active]), empty: ("Trash only", [])}
+        )
+        self.assertEqual(plan.covers, {mixed: active})
+        self.assertFalse(plan.deferred)
         code, stdout, stderr = self.cli()
         self.assertEqual((code, stderr), (0, ""))
         self.assertIn("1 checksum-verified originals", stdout)
-        self.assertIn("0 complete owned albums", stdout)
-        self.assertEqual(stdout.count("1 trashed members outside the restore scope"), 2)
+        self.assertIn("2 complete owned albums", stdout)
+        self.assertEqual(stdout.count("Excluded 1 trashed album member."), 2)
+        self.assertEqual(stdout.count("The saved cover is in trash."), 1)
+
+    def test_trash_does_not_mask_missing_active_member(self):
+        active, _, _ = self.add_asset("active.jpg")
+        trash, _, _ = self.add_asset("trash.jpg", is_trashed=True)
+        other, _, _ = self.add_asset("other.jpg", is_trashed=True)
+        missing = str(uuid4())
+        album = self.add_album("Mixed", [trash, active, missing, other], self.owner)
+        plan = self.plan()
+        self.assertIn(missing, " ".join(plan.problems))
+        self.assertNotIn(album, plan.albums)
+        self.assertEqual(
+            plan.notices, [f"Album 'Mixed' ({album}): Excluded 2 trashed album members."]
+        )
 
     def test_rejects_non_boolean_trash_flags_even_for_unalbumed_assets(self):
         identity, _, _ = self.add_asset("loose.jpg")

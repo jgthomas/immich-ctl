@@ -13,7 +13,7 @@ from immich_ctl.album import asset_id
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_apply import Upload, apply_restore, upload_from_backup
-from immich_ctl.restore_relationships import album_cover, plan_stacks
+from immich_ctl.restore_relationships import active_album, album_cover, plan_stacks
 
 
 @dataclass
@@ -22,6 +22,7 @@ class RestorePlan:
     snapshot_digest: str | None = None
     uploads: dict[str, Upload] = field(default_factory=dict)
     albums: dict[str, tuple[str, list[str]]] = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     unused_sidecars: int = 0
@@ -214,14 +215,14 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
         dependencies = []
         blocked = []
         omitted = []
-        trashed_members = []
+        members, cover, notice = active_album(members, album_cover(album, set(members)), trashed)
+        if notice:
+            plan.notices.append(f"Album {label}: {notice}")
         for member in members:
             if member in available:
                 continue
             member_owner = owners.get(member)
-            if member in trashed:
-                trashed_members.append(member)
-            elif member_owner is not None and member_owner != owner:
+            if member_owner is not None and member_owner != owner:
                 dependencies.append(f"{member} from account {member_owner}")
             elif member not in wanted and member in owned:
                 omitted.append(member)
@@ -233,11 +234,7 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
             plan.deferred.append(f"Album {label} needs {', '.join(dependencies)}.")
         if omitted:
             plan.deferred.append(f"Album {label} has {len(omitted)} members outside the selection.")
-        if trashed_members:
-            plan.deferred.append(
-                f"Album {label} has {len(trashed_members)} trashed members outside the restore scope."
-            )
-        if not (blocked or dependencies or omitted or trashed_members):
+        if not (blocked or dependencies or omitted):
             name, description = album["name"], album.get("description")
             if not isinstance(name, str) or not name.strip():
                 plan.problems.append(f"Invalid album name for {identity}.")
@@ -247,7 +244,6 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
                 continue
             plan.albums[identity] = (name, members)
             plan.descriptions[identity] = description
-            cover = album_cover(album, set(members))
             if cover:
                 plan.covers[identity] = cover
     return plan
@@ -307,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(plan.covers)} saved album covers and {len(plan.stacks)} complete asset stacks.")
     if plan.unused_sidecars:
         print(f"{plan.unused_sidecars} sidecars outside the restore scope.")
+    for notice in plan.notices:
+        print(f"Note: {notice}")
     for deferred in plan.deferred:
         print(f"Deferred: {deferred}")
     for problem in plan.problems:

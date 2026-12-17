@@ -887,8 +887,13 @@ albums, and reports members that depend on another account. It exits with status
 ambiguous identical content.
 
 The default scope is all non-trashed assets owned by the snapshot account.
-Albums that include trashed members are deferred because their exact membership
-falls outside that scope. If an asset has several archive copies, the preview
+The snapshot retains trash status and album membership. Individual and shared
+restores report how many trashed members they exclude from each affected album.
+A full restore keeps the remaining members and creates an empty album if every
+member was trashed. If the saved cover was trashed, Immich chooses a cover from
+the remaining photos or videos. Missing active originals still fail validation.
+
+If an asset has several archive copies, the preview
 uses the first copy whose bytes and required upload metadata pass validation.
 Supply `--asset-ids-file FILE` to check a subset with one source ID per line.
 The preview includes linked Live Photo motion assets and defers albums with
@@ -988,7 +993,9 @@ The preview checks for distinct accounts on a common source and destination,
 compares shared album copies by ID, and resolves contributions through each
 owner's mappings. **Reuse** means the individual restore created the album
 and its sharing still needs configuring. **Create** means a mixed-owner album
-was deferred. A contributing viewer may need temporary editor access.
+was deferred. Only active members count towards contributions. A viewer whose
+only contributions are in trash keeps viewer access throughout. A viewer
+contributing active assets may need temporary editor access.
 Missing accounts, conflicting snapshots, unavailable contributors and invalid
 state result in a nonzero exit. Resolve discrepancies before proceeding.
 

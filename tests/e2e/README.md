@@ -54,16 +54,22 @@ All three own the same first JPEG independently, plus different images with
 matching filenames. Nine albums include private, shared, empty, duplicate-name
 and mixed-owner examples. Holiday contains one asset from each account.
 
+A moves one additional photo to trash after adding it to Private A, Family
+and Shared empty. The test requires the snapshots to retain that membership
+and trash status, the archiver to skip the photo, and the previews to report
+its exclusion. Recovery must leave Shared empty with zero members and preserve
+all active members of the other two albums.
+
 The test runs the stock archiver separately with each account's key and default
 sharing settings. It compares every file and sidecar against its owner's fixture.
 It checks snapshot membership, ownership and roles from each user's perspective,
 then stops the source and checks each offline restore plan by album ID.
 
-| Account | Owned originals | Other owners' assets in snapshot | Visible albums | Ready owned albums | Deferred owned albums |
+| Account | Archived originals | Other owners' assets in snapshot | Visible albums | Ready owned albums | Deferred owned albums |
 |---|---:|---:|---:|---:|---:|
 | A | 10 | 4 | 6 | 2 | 2 |
-| B | 8 | 4 | 5 | 1 | 2 |
-| C | 6 | 4 | 6 | 2 | 0 |
+| B | 8 | 5 | 5 | 1 | 2 |
+| C | 6 | 5 | 6 | 2 | 0 |
 
 With the source still stopped, the test creates three accounts on a fresh
 destination without partner sharing. It applies each restore sequentially

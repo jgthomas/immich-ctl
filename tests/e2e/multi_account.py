@@ -10,6 +10,7 @@ from contextlib import closing
 from helpers import ROOT, cli, run, trial
 
 COUNTS = {"A": 10, "B": 8, "C": 6}
+TRASH_ALBUMS = {"private-a", "family", "empty"}
 # Unique descriptions identify the two albums called Memories.
 # Each asset label starts with its owner's account.
 ALBUMS = [
@@ -33,6 +34,9 @@ class MultiAccount(unittest.TestCase):
             self.assertEqual(len({u.owner for u in self.users.values()}), 3)
             self.seed()
             self.share()
+            for desc in TRASH_ALBUMS:
+                self.add(source, "albums/" + self.album_ids[desc], "A10")
+            source.api("assets", dict(ids=[self.ids["A10"]], force=False), "DELETE")
             exports = {}
             for name, user in self.users.items():
                 archive = self.work / name / "archive"
@@ -51,6 +55,9 @@ class MultiAccount(unittest.TestCase):
                     if name != owner:
                         self.assertEqual(lines, [])
                         continue
+                    if desc in TRASH_ALBUMS:
+                        self.assertIn("Excluded 1 trashed album member", " ".join(lines))
+                        lines = [line for line in lines if not line.startswith("Note:")]
                     self.assertEqual(len(lines), 1, preview)
                     foreign = [m for m in members if m[0] != owner]
                     if foreign:
@@ -126,6 +133,7 @@ class MultiAccount(unittest.TestCase):
                 previous = current
             dest.compose("stop")
             plan = cli(self.work, "immich-restore-shared", "--config", config, "--show-mappings")
+            self.assertEqual(plan.count("Excluded 1 trashed album member"), 2, plan)
             self.assertEqual(plan.count("  Create as "), 4, plan)
             self.assertEqual(plan.count("  Reuse "), 2, plan)
             self.assertEqual(plan.count("temporary editor needed"), 3, plan)
@@ -375,7 +383,7 @@ class MultiAccount(unittest.TestCase):
         self.originals = {}
         date = "2020-01-02T12:00:00.000Z"
         for name, user in self.users.items():
-            for index in range(COUNTS[name]):
+            for index in range(COUNTS[name] + int(name == "A")):
                 label = f"{name}{index}"
                 # All three accounts own the same bytes at index zero.
                 if index == 0 and name != "A":
@@ -411,7 +419,7 @@ class MultiAccount(unittest.TestCase):
                 self.assertEqual(result["status"], "created")
                 self.ids[label] = result["id"]
                 self.originals[label] = content
-        self.assertEqual(len(set(self.ids.values())), sum(COUNTS.values()))
+        self.assertEqual(len(set(self.ids.values())), sum(COUNTS.values()) + 1)
 
     def add(self, user, path, label, error=None):
         identity = self.ids[label]
@@ -476,7 +484,7 @@ class MultiAccount(unittest.TestCase):
 
     def check_export(self, name, archive, data):
         owned = {label for label in self.ids if label[0] == name}
-        expected = {self.ids[k] for k in owned}
+        expected = {self.ids[k] for k in owned if k != "A10"}
         self.assertEqual(data["account_id"], self.users[name].owner)
         sidecars = list(archive.rglob("*.json"))
         self.assertCountEqual(
@@ -500,7 +508,12 @@ class MultiAccount(unittest.TestCase):
             expected_albums.add(identity)
             album = albums[identity]
             self.assertEqual((album["name"], album["description"]), (title, desc))
-            self.assertEqual(album["cover_asset_id"], self.ids[members[-1]] if members else None)
+            if desc == "empty":
+                self.assertIn(album["cover_asset_id"], (None, self.ids["A10"]))
+            else:
+                self.assertEqual(album["cover_asset_id"], self.ids[members[-1]])
+            if desc in TRASH_ALBUMS:
+                members = [*members, "A10"]
             self.assertCountEqual(album["asset_ids"], [self.ids[m] for m in members])
             self.assertCountEqual(
                 album["users"],
@@ -512,10 +525,11 @@ class MultiAccount(unittest.TestCase):
         for row in data["assets"]:
             label = by_id[row["id"]]
             self.assertEqual(row["owner_id"], self.users[label[0]].owner)
+            self.assertIs(row["is_trashed"], label == "A10")
             if label in owned:
                 self.assertEqual(row["checksum"], hashlib.sha1(self.originals[label]).hexdigest())
         print(
-            f"{name}: {len(owned)} originals, {len(visible) - len(owned)} foreign references, {len(albums)} albums",
+            f"{name}: {len(expected)} originals, {len(visible) - len(owned)} foreign references, {len(albums)} albums",
             flush=True,
         )
 

@@ -16,6 +16,20 @@ def album_cover(row: dict[str, Any], members: set[str]) -> str | None:
     return cover
 
 
+def active_album(
+    members: list[str], cover: str | None, trashed: set[str]
+) -> tuple[list[str], str | None, str | None]:
+    active = [member for member in members if member not in trashed]
+    count = len(members) - len(active)
+    if not count:
+        return active, cover, None
+    notice = f"Excluded {count} trashed album {'member' if count == 1 else 'members'}."
+    if cover in trashed:
+        notice += " The saved cover is in trash."
+        cover = None
+    return active, cover, notice
+
+
 def ensure_cover(
     client: AlbumClient, owner: str, target: str, cover: str, *, verified: bool
 ) -> None:
