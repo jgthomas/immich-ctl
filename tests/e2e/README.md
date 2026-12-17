@@ -43,8 +43,32 @@ two JPEGs. `camera.jpg` must recover its embedded 2018 capture time (including
 the UTC+02:00 offset conversion) and London coordinates despite the source
 edits. `date.jpg` has no EXIF. It must retain the photo’s 2010 capture time
 from the snapshot despite its stale 2020 sidecar, with no GPS location.
-The synthetic Live Photo exercises Immich's link handling. Interrupted writes
-are outside this single-account scenario.
+The synthetic Live Photo exercises Immich's link handling.
+
+### Single-account interruption and resume
+
+After the uninterrupted passes, the test restores the same offline archive to
+a second empty account with its own SQLite file. A child process runs the real
+restore entry point and exits abruptly with `os._exit` at each boundary below.
+Each restart continues from the previous interruption. The test compares the
+journal with a fresh destination snapshot and rejects attempts to upload bytes
+already present, even if server deduplication would hide the extra request.
+
+| Crash point | Expected recovery |
+|---|---|
+| Three asset mappings committed | All three IDs survive. Upload the remaining originals. |
+| Upload accepted before mapping saved | Discover the fourth asset by checksum and record its existing ID. |
+| Motion video saved, before the Live Photo still | Reuse the motion ID when linking the still. |
+| Stack created before its ID is saved | Match the stack by membership and primary asset. |
+| Album creation pending before sending the request | Ordinary resume stops. Confirm absence and explicitly retry. |
+| Nonempty album created before its ID is saved | Ordinary resume stops. Verify the album and explicitly adopt it. |
+| Cover written before recording verification | Recheck the saved cover and record it. The fixture changes the initial thumbnail before adoption to force a real update. |
+| Before marking the full restore complete | Change a verified album cover. Resume must report the conflict, preserve the changed cover and leave the journal incomplete. Restore the original cover and resume successfully. |
+
+The final resume and a further repeat use the ordinary CLI. Both must report
+zero uploads and preserve all asset, stack and album IDs, original bytes,
+metadata and relationships. These crashes occur between requests. They do
+not exercise a network disconnect partway through a transfer.
 
 ## Independent three-account recovery (`make test-e2e-multi`)
 

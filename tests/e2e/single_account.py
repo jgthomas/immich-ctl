@@ -2,10 +2,13 @@
 
 import hashlib
 import json
+import sqlite3
+import sys
 import unittest
+from contextlib import closing
 from datetime import datetime
 
-from helpers import cli, run, trial, wait_for
+from helpers import ROOT, cli, run, trial, wait_for
 from PIL import Image, TiffImagePlugin
 
 ORIGINAL = "2020-01-02T12:00:00.000Z"
@@ -67,6 +70,134 @@ class SingleAccount(unittest.TestCase):
             before = self.verify(dest, "first")
             self.assertIn("(0 uploaded)", self.restore(dest))
             self.assertEqual(before, self.verify(dest, "repeat"))
+
+            self.interruptions(dest.add_user("interrupted"))
+
+    def interruptions(self, dest):
+        state = self.work / "interrupted.sqlite"
+        args = [
+            "--archive",
+            self.archive,
+            "--snapshot",
+            self.snapshot,
+            "--apply",
+            "--config",
+            dest.config,
+            "--state",
+            state,
+        ]
+        backup = json.loads(self.snapshot.read_bytes())
+        albums = {a["id"]: a for a in backup["albums"]}
+        stack = backup["stacks"][0]["id"]
+        previous = {}
+        checksums = {a["id"]: a["checksum"] for a in backup["assets"]}
+
+        def journal(complete=False):
+            with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+                rows = db.execute("SELECT owner FROM restore_complete").fetchall()
+                self.assertEqual(rows, [(dest.owner,)] if complete else [])
+                saved = {kind: {} for kind in ("asset", "album", "stack", "cover")}
+                for kind, source, target in db.execute(
+                    "SELECT kind, source, destination FROM restore_ids"
+                ):
+                    if kind in saved:
+                        saved[kind][source] = target
+                return saved
+
+        def crash(point, *options):
+            run(
+                self.work,
+                sys.executable,
+                ROOT / "tests/e2e/interrupt_single.py",
+                point,
+                ",".join(checksums[k] for k in previous),
+                *args,
+                *options,
+                expected=86,
+            )
+            print(f"Interrupted individual restore at {point}", flush=True)
+            saved = journal()
+            _, data = dest.snapshot(f"after-{point}")
+            live = {self.ids[self.by_hash[a["checksum"]]]: a["id"] for a in data["assets"]}
+            self.assertEqual(len(live), len(data["assets"]))
+            self.assertLessEqual(previous.items(), live.items())
+            previous.update(live)
+            if point == "uploaded":
+                self.assertEqual(len(live), 4)
+                self.assertEqual(len(saved["asset"]), 3)
+                self.assertLessEqual(saved["asset"].items(), live.items())
+            else:
+                self.assertEqual(saved["asset"], live)
+            return saved, data
+
+        saved, _ = crash("checkpoint")
+        self.assertEqual(len(saved["asset"]), 3)
+        partial, _ = crash("uploaded")
+        self.assertEqual(partial, saved)
+        saved, _ = crash("before-still")
+        self.assertIn(self.ids[0], saved["asset"])
+        self.assertNotIn(self.ids[1], saved["asset"])
+        saved, data = crash("stack")
+        self.assertEqual(set(saved["asset"]), set(self.ids))
+        self.assertEqual(saved["stack"], {})
+        (created_stack,) = data["stacks"]
+        targets = saved["asset"]
+        self.assertEqual(created_stack["primary_asset_id"], targets[self.primary])
+        self.assertCountEqual(created_stack["asset_ids"], [targets[k] for k in self.ids[7:9]])
+
+        def pending(saved):
+            (source,) = [k for k, v in saved["album"].items() if v is None]
+            error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+            self.assertIn(f"Creation outcome unknown for source album {source}", error)
+            self.assertEqual(journal(), saved)
+            return source
+
+        saved, data = crash("before-create")
+        self.assertEqual(saved["stack"], {stack: created_stack["id"]})
+        self.assertFalse(data["albums"])
+        retry = pending(saved)
+        self.assertEqual(dest.api("albums"), [])
+        saved, data = crash("created", "--retry-pending-album", retry)
+        source = pending(saved)
+        (created,) = [a for a in data["albums"] if a["id"] not in saved["album"].values()]
+        target = created["id"]
+        self.assertEqual(created["description"], albums[source]["description"])
+        self.assertCountEqual(
+            created["asset_ids"], [targets[k] for k in albums[source]["asset_ids"]]
+        )
+        # Force a real cover PATCH even if Immich chose the intended thumbnail by chance.
+        cover = targets[albums[source]["cover_asset_id"]]
+        other = next(k for k in created["asset_ids"] if k != cover)
+        dest.api("albums/" + target, dict(albumThumbnailAssetId=other), "PATCH")
+        saved, _ = crash("cover", "--adopt-album", target)
+        self.assertEqual(saved["album"][source], target)
+        self.assertNotIn(source, saved["cover"])
+        self.assertEqual(dest.api("albums/" + target)["albumThumbnailAssetId"], cover)
+
+        saved, data = crash("before-complete")
+        self.assertEqual(saved["cover"][source], target)
+        self.assertEqual(len(data["albums"]), len(ALBUMS))
+        verified = self.verify(dest, "interrupted")
+        _, album_ids, stack_id = verified
+        self.assertEqual(saved["stack"], {stack: stack_id})
+        self.assertEqual(
+            saved["album"], {k: album_ids[a["description"]] for k, a in albums.items()}
+        )
+        self.assertEqual(
+            saved["cover"], {k: saved["album"][k] for k, a in albums.items() if a["cover_asset_id"]}
+        )
+        # A completed mapping must not let resume skip destination verification.
+        dest.api("albums/" + target, dict(albumThumbnailAssetId=other), "PATCH")
+        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        self.assertIn(f"Previously verified cover changed for album {target}.", error)
+        self.assertEqual(journal(), saved)
+        self.assertEqual(dest.api("albums/" + target)["albumThumbnailAssetId"], other)
+        dest.api("albums/" + target, dict(albumThumbnailAssetId=cover), "PATCH")
+
+        for label in ("resumed", "resumed-repeat"):
+            self.assertIn("(0 uploaded)", cli(self.work, "immich-restore", *args))
+            self.assertEqual(journal(complete=True), saved)
+            self.assertEqual(self.verify(dest, label), verified)
 
     def seed(self, source):
         self.files = []
