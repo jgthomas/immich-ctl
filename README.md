@@ -873,6 +873,8 @@ command below for the relationships it can recreate.
 
 ## Preview or apply a backup restore
 
+For step-by-step instructions, follow the [Immich recovery runbook](RECOVERY.md).
+
 Check one account’s `immich-archiver` archive against its saved
 `immich-snapshot` before setting up a destination:
 
