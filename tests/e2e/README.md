@@ -1,6 +1,7 @@
 # Live Immich tests
 
-Run `make test-e2e` from the repository root for both scenarios.
+Run `make test-e2e` from the repository root for single-account and shared recovery.
+The larger transfer test has its own target, `make test-e2e-transfer`.
 The suite runs separately from normal discovery, CI and mutation testing.
 
 The Make targets use uv to install the locked `e2e` dependency group and run
@@ -69,6 +70,28 @@ The final resume and a further repeat use the ordinary CLI. Both must report
 zero uploads and preserve all asset, stack and album IDs, original bytes,
 metadata and relationships. These crashes occur between requests. They do
 not exercise a network disconnect partway through a transfer.
+
+## Interrupted large uploads (`make test-e2e-transfer`)
+
+Run this optional test on Linux with FFmpeg built with libx264. Allow room
+for a roughly 267 MiB video in the temporary directory and two restored
+copies plus Immich processing and temporary files in Docker storage.
+
+The fixture builds a local archive, sidecars and snapshot directly. It assigns
+source IDs so a small JPEG finishes before the video starts. Two fresh accounts
+on one disposable destination exercise independent failures. A child process
+runs the production restore entry point and counts multipart body bytes after
+each socket write returns. Around halfway through the video it either kills
+itself with SIGKILL or shuts down the upload socket. The latter must return
+the CLI's unknown-outcome error with resume guidance.
+
+After each interruption only the JPEG may appear in the destination snapshot
+and SQLite mappings. The journal must have no completion record. Resume must
+keep the JPEG's ID, send just one complete video and stay below 128 MiB peak
+resident memory for the restore process. The test verifies destination ownership
+and checksums, compares the downloaded video byte for byte in chunks and repeats
+the ordinary CLI with zero uploads. The memory limit guards against buffering
+the entire fixture in the client. It excludes Immich and FFmpeg.
 
 ## Independent three-account recovery (`make test-e2e-multi`)
 
