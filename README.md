@@ -887,6 +887,20 @@ albums, and reports members that depend on another account. It exits with status
 1 if it finds a problem such as a missing original, an unverifiable checksum or
 ambiguous identical content.
 
+Long operations report progress on stderr after 1,000 items or 10 seconds,
+whichever comes first. Updates occur between items, so a large video can take
+longer. Each phase shows elapsed time and a percentage when its total is
+known. During apply, the counts distinguish newly uploaded originals from
+those verified and reused on the destination.
+
+```text
+Checking archive originals: 12,000 / 55,797 (21.5%)  elapsed 0:03:42
+Restoring originals: 8,000 / 55,797 (14.3%) (7,850 uploaded, 150 reused)  elapsed 0:42:16
+```
+
+Use `--quiet` on either restore command to hide periodic updates. The normal
+summary and errors remain visible.
+
 The default scope is all non-trashed assets owned by the snapshot account.
 The snapshot retains trash status and album membership. Individual and shared
 restores report how many trashed members they exclude from each affected album.
@@ -977,6 +991,9 @@ from the error message. Cross-account album resolution and sharing permissions
 are outside this command's current scope.
 
 ## Preview or apply shared album recovery
+
+Shared apply reports verification progress by distinct destination original.
+An original in several selected albums counts once.
 
 After completing each individual restore, run the shared preview with both
 Immich servers offline if desired. It reads local files only. Use a TOML file

@@ -11,6 +11,7 @@ from email import policy
 from email.parser import BytesParser
 from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count as ticks
 from itertools import islice
 from pathlib import Path
 from unittest.mock import patch
@@ -328,6 +329,32 @@ class RestoreApplyTest(unittest.TestCase):
                 ]
             )
         return code, out.getvalue(), err.getvalue()
+
+    def test_progress_reports_verified_uploads_and_reuse_on_stderr(self):
+        self.add_asset("private.jpg")
+        self.add_asset("another.jpg")
+        self.lose_upload = True
+        with patch("immich_ctl.restore_progress.monotonic", side_effect=ticks(0, 10)):
+            code, _, error = self.apply()
+            self.assertEqual(code, 1)
+            self.assertNotIn("Restoring originals:", error)
+            code, output, progress = self.apply()
+            self.assertEqual(code, 0, progress)
+            self.assertIn("Indexing sidecars: 1 / 2 (50.0%)", progress)
+            self.assertIn("Indexing sidecars: 2 / 2 (100.0%)", progress)
+            self.assertIn("Checking archive originals: 2 / 2 (100.0%)", progress)
+            self.assertIn("Scanning destination assets: 1 ", progress)
+            self.assertIn("Restoring originals: 2 / 2 (100.0%) (1 uploaded, 1 reused)", progress)
+            self.assertNotIn("private.jpg", progress)
+            self.assertNotIn("elapsed", output)
+            self.assertIn("Verified 2 destination originals (1 uploaded)", output)
+            code, output, error = self.apply("--quiet")
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("Verified 2 destination originals (0 uploaded)", output)
+            self.assets.clear()
+            code, _, error = self.apply("--quiet")
+            self.assertEqual(code, 1)
+            self.assertIn("missing or has changed", error)
 
     def test_broken_archive_stops_before_any_destination_write(self):
         self.add_asset("photo.jpg")

@@ -13,7 +13,7 @@ from immich_ctl.album import AlbumClient, PermissionRejected
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_shared import Account, Album, PlannedAlbum, main
-from immich_ctl.restore_shared_apply import add_assets, apply_shared
+from immich_ctl.restore_shared_apply import add_assets, apply_shared, verify_assets
 from tests.restore_faults import full_at
 
 
@@ -200,6 +200,18 @@ class SharedApplyTests(unittest.TestCase):
         self.assertFalse(self.pending_grants())
         self.apply(False)
         self.assertFalse(self.writes)
+
+    def test_shared_progress_counts_an_original_in_two_albums_once(self):
+        self.plan[uid()] = self.plan[self.source]
+        with (
+            patch("immich_ctl.restore_progress.monotonic", side_effect=[0, 10]),
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            verify_assets(self.users, self.clients, self.plan, quiet=False)
+        self.clients[self.b].read.assert_called_once_with("/assets/" + self.new)
+        self.assertEqual(
+            err.getvalue(), "Verifying shared originals: 1 / 1 (100.0%)  elapsed 0:00:10\n"
+        )
 
     def test_contributor_cover_set_after_membership_and_cleanup(self):
         self.plan[self.source].album.cover = self.old

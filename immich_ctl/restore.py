@@ -13,6 +13,7 @@ from immich_ctl.album import asset_id
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_apply import Upload, apply_restore, upload_from_backup
+from immich_ctl.restore_progress import Progress
 from immich_ctl.restore_relationships import active_album, album_cover, plan_stacks
 
 
@@ -53,9 +54,13 @@ def by_id(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
-def index_sidecars(archive: Path, wanted: set[str], plan: RestorePlan) -> dict[str, list[Path]]:
+def index_sidecars(
+    archive: Path, wanted: set[str], plan: RestorePlan, quiet: bool
+) -> dict[str, list[Path]]:
     sidecars: dict[str, list[Path]] = {}
-    for path in sorted(archive.rglob("*.json")):
+    paths = sorted(archive.rglob("*.json"))
+    progress = Progress("Indexing sidecars", quiet, len(paths))
+    for path in progress.track(paths):
         if path.is_symlink() or not path.is_file():
             plan.problems.append(f"Invalid sidecar path: {path.relative_to(archive)}.")
             continue
@@ -93,10 +98,12 @@ def check_originals(
     assets: dict[str, dict[str, Any]],
     wanted: set[str],
     plan: RestorePlan,
+    quiet: bool,
 ) -> None:
-    sidecars = index_sidecars(archive, wanted, plan)
+    sidecars = index_sidecars(archive, wanted, plan, quiet)
     checksums: dict[str, str] = {}
-    for identity in sorted(wanted):
+    progress = Progress("Checking archive originals", quiet, len(wanted))
+    for identity in progress.track(sorted(wanted)):
         if identity not in sidecars:
             plan.problems.append(f"Missing usable sidecar for {identity}.")
             continue
@@ -133,7 +140,9 @@ def check_originals(
         checksums.setdefault(checksum, identity)
 
 
-def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None) -> RestorePlan:
+def build_plan(
+    archive: Path, snapshot: Path, selection: set[str] | None = None, *, quiet: bool = True
+) -> RestorePlan:
     if not archive.is_dir():
         raise ValueError(f"Archive directory does not exist: {archive}.")
     raw = snapshot.read_bytes()
@@ -186,7 +195,7 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
             raise ValueError(f"Invalid Live Photo dependency for {still}.")
 
     plan = RestorePlan(owner, snapshot_digest=digest, motion_ids=motion_ids)
-    check_originals(archive, assets, wanted, plan)
+    check_originals(archive, assets, wanted, plan, quiet)
     available = {
         identity
         for identity in plan.uploads
@@ -251,6 +260,7 @@ def build_plan(archive: Path, snapshot: Path, selection: set[str] | None = None)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quiet", action="store_true", help="Hide periodic progress on stderr")
     parser.add_argument("--archive", required=True, type=Path, metavar="DIRECTORY")
     parser.add_argument("--snapshot", required=True, type=Path, metavar="JSON")
     parser.add_argument(
@@ -290,7 +300,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.asset_ids_file is not None
             else None
         )
-        plan = build_plan(args.archive.expanduser(), args.snapshot.expanduser(), selection)
+        plan = build_plan(
+            args.archive.expanduser(), args.snapshot.expanduser(), selection, quiet=args.quiet
+        )
     except (OSError, KeyError, TypeError, AttributeError, ValueError) as error:
         print(f"Cannot plan restore: {error}", file=sys.stderr)
         return 1
@@ -322,7 +334,12 @@ def main(argv: list[str] | None = None) -> int:
                 "Restore state must be outside the archive and separate from input files."
             )
         apply_restore(
-            plan, args.config.expanduser(), state, args.adopt_album, args.retry_pending_album
+            plan,
+            args.config.expanduser(),
+            state,
+            args.adopt_album,
+            args.retry_pending_album,
+            quiet=args.quiet,
         )
     except (ConfigError, ValidationError, OSError, ValueError) as error:
         print(f"Restore stopped: {error}", file=sys.stderr)

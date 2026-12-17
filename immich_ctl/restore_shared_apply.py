@@ -14,6 +14,7 @@ from immich_ctl.album import BATCH_SIZE, AlbumClient, PermissionRejected, asset_
 from immich_ctl.config import load_config
 from immich_ctl.folder_validate import ValidationError
 from immich_ctl.restore_apply import check_album_recovery, mapped_ids, open_state, record
+from immich_ctl.restore_progress import Progress
 from immich_ctl.restore_relationships import ensure_cover
 from immich_ctl.snapshot import album_users, asset_record, search_assets
 
@@ -37,14 +38,21 @@ def connect(users: dict[str, Account]) -> dict[str, AlbumClient]:
 
 
 def verify_assets(
-    users: dict[str, Account], clients: dict[str, AlbumClient], plan: dict[str, PlannedAlbum]
+    users: dict[str, Account],
+    clients: dict[str, AlbumClient],
+    plan: dict[str, PlannedAlbum],
+    quiet: bool,
 ) -> None:
-    checked = set()
+    remaining = {
+        new for item in plan.values() for pairs in item.contributions.values() for _, new in pairs
+    }
+    total = len(remaining)
+    progress = Progress("Verifying shared originals", quiet, total)
     for item in plan.values():
         for source, pairs in item.contributions.items():
             user = users[source]
             for old, new in pairs:
-                if new in checked:
+                if new not in remaining:
                     continue
                 data = clients[source].read("/assets/" + new)
                 actual = asset_record(data, user.destination)
@@ -58,7 +66,8 @@ def verify_assets(
                     or actual["visibility"] != expected["visibility"]
                 ):
                     raise ValidationError(f"{user.label}: destination asset {new} changed.")
-                checked.add(new)
+                remaining.remove(new)
+                progress.update(total - len(remaining))
 
 
 def roles(client: AlbumClient, target: str, owner: str) -> dict[str, str]:
@@ -268,6 +277,7 @@ def apply_shared(
     *,
     confirm_viewer: list[str] | None = None,
     selection: set[str] | None = None,
+    quiet: bool = True,
 ) -> None:
     identity = hashlib.sha256(
         json.dumps(["shared-v1", sorted(u.digest for u in users.values())]).encode()
@@ -338,7 +348,7 @@ def apply_shared(
         if selection is not None:
             plan = {old: item for old, item in plan.items() if old in selection}
         clients = connect(users)
-        verify_assets(users, clients, plan)
+        verify_assets(users, clients, plan, quiet)
         # Check every mapped album and contribution before the first new write.
         inventories: dict[str, list] = {}
         for old, item in plan.items():

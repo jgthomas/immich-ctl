@@ -279,6 +279,7 @@ def preview(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quiet", action="store_true", help="Hide periodic progress on stderr")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--config", type=Path, help="Recovery TOML with snapshot and state paths")
     inputs.add_argument(
@@ -355,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.retry_pending_album,
                 confirm_viewer=args.confirm_viewer,
                 selection=selection,
+                quiet=args.quiet,
             )
         return 0
     except (

@@ -19,6 +19,7 @@ from urllib.request import Request
 from immich_ctl.album import AlbumClient, asset_id, owned_album
 from immich_ctl.config import load_config
 from immich_ctl.folder_validate import RESPONSE_LIMIT, ValidationError, timestamp
+from immich_ctl.restore_progress import Progress
 from immich_ctl.restore_relationships import ensure_cover, restore_stacks
 from immich_ctl.snapshot import search_assets
 
@@ -232,10 +233,12 @@ def restore_originals(
     client: RestoreClient,
     owner: str,
     db: sqlite3.Connection,
+    quiet: bool,
 ) -> dict[str, str]:
     wanted = {item.encoded_checksum for item in uploads.values()}
     existing = {}
-    for asset in search_assets(client):
+    scan = Progress("Scanning destination assets", quiet)
+    for asset in scan.track(search_assets(client)):
         checksum = asset.get("checksum")
         if asset.get("ownerId") != owner or checksum not in wanted:
             continue
@@ -251,6 +254,7 @@ def restore_originals(
             )
     mapping: dict[str, str] = {}
     uploaded = 0
+    progress = Progress("Restoring originals", quiet, len(uploads))
     for identity in sorted(uploads, key=lambda value: (value in plan.motion_ids, value)):
         original = uploads[identity]
         motion = mapping[plan.motion_ids[identity]] if identity in plan.motion_ids else None
@@ -279,6 +283,7 @@ def restore_originals(
         if identity not in saved:
             record(db, "asset", identity, destination)
         mapping[identity] = destination
+        progress.update(len(mapping), uploaded=uploaded)
     print(f"Verified {len(mapping)} destination originals ({uploaded} uploaded).")
     return mapping
 
@@ -449,6 +454,8 @@ def apply_restore(
     state: Path,
     adopt: str | None,
     retry: str | None,
+    *,
+    quiet: bool = True,
 ) -> None:
     uploads = plan.uploads
     server, key = load_config(config)
@@ -503,7 +510,7 @@ def apply_restore(
                 db.execute("DELETE FROM restore_ids WHERE kind='snapshot'")
             if not binding:
                 record(db, "relationships", "plan", relationships)
-            mapping = restore_originals(plan, uploads, client, owner, db)
+            mapping = restore_originals(plan, uploads, client, owner, db, quiet)
             saved_stacks = mapped_ids(db, "stack")
             stacks = restore_stacks(client, plan.stacks, mapping, saved_stacks)
             for old, target in stacks.items():

@@ -458,6 +458,7 @@ class SharedTests(unittest.TestCase):
         ):
             self.assertEqual(main(args), 0)
             users, plan, *params = apply.call_args.args
+            self.assertFalse(apply.call_args.kwargs["quiet"])
             self.assertEqual(users[self.a].config, self.root / "account.ini")
             self.assertEqual(params, [state, True, self.saved, None])
             self.assertEqual(len(users[self.a].digest), 64)
@@ -465,7 +466,8 @@ class SharedTests(unittest.TestCase):
             self.assertEqual(plan[self.mixed].album.owner, self.a)
             self.assertEqual(plan[self.empty].existing, self.saved)
             self.assertEqual(plan[self.mixed].contributions[self.b], [(self.y, self.target[1])])
-            self.assertEqual(main(args[:-2] + ["--retry-pending-album", self.mixed]), 0)
+            self.assertEqual(main(args[:-2] + ["--quiet", "--retry-pending-album", self.mixed]), 0)
+            self.assertTrue(apply.call_args.kwargs["quiet"])
             self.assertEqual(apply.call_args.args[-2:], (None, self.mixed))
             self.assertEqual(main(args[:-2] + ["--confirm-viewer", self.saved, self.b]), 0)
             self.assertEqual(apply.call_args.kwargs["confirm_viewer"], [self.saved, self.b])
