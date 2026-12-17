@@ -13,7 +13,7 @@ services:
     volumes:
       - media:/data
     ports:
-      - "127.0.0.1::2283"
+      - "127.0.0.1:${E2E_PORT:-}:2283"
     depends_on:
       redis:
         condition: service_started

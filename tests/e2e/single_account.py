@@ -71,9 +71,9 @@ class SingleAccount(unittest.TestCase):
             self.assertIn("(0 uploaded)", self.restore(dest))
             self.assertEqual(before, self.verify(dest, "repeat"))
 
-            self.interruptions(dest.add_user("interrupted"))
+            self.interruptions(dest, dest.add_user("interrupted"))
 
-    def interruptions(self, dest):
+    def interruptions(self, server, dest):
         state = self.work / "interrupted.sqlite"
         args = [
             "--archive",
@@ -134,6 +134,20 @@ class SingleAccount(unittest.TestCase):
         self.assertEqual(len(saved["asset"]), 3)
         partial, _ = crash("uploaded")
         self.assertEqual(partial, saved)
+
+        # The destination has four originals but only three have saved IDs.
+        server.compose("stop", "immich-server")
+        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        self.assertIn("Connection failed", error)
+        self.assertNotIn("Traceback", error)
+        self.assertEqual(journal(), saved)
+        # Docker can reassign ephemeral ports. Keep the endpoint bound to the journal.
+        with server.env.open("a") as env:
+            env.write(f"E2E_PORT={server.port}\n")
+        server.compose("up", "-d", "--wait", "--wait-timeout", "150", "immich-server")
+        self.assertEqual(dest.api("users/me")["id"], dest.owner)
+        print("Destination restarted with the same account and state", flush=True)
+
         saved, _ = crash("before-still")
         self.assertIn(self.ids[0], saved["asset"])
         self.assertNotIn(self.ids[1], saved["asset"])

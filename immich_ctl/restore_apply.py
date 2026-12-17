@@ -128,6 +128,18 @@ class RestoreClient(AlbumClient):
                     payload = response.read(RESPONSE_LIMIT + 1)
             except HTTPError as error:
                 error.close()
+                if error.code in (401, 403):
+                    raise ValidationError(
+                        f"Upload denied (HTTP {error.code}). Check destination credentials and permissions."
+                    ) from None
+                if error.code == 429:
+                    raise ValidationError(
+                        "Upload rate limited (HTTP 429). Wait before resuming."
+                    ) from None
+                if 500 <= error.code < 600:
+                    raise ValidationError(
+                        f"Upload returned HTTP {error.code}. Outcome unknown. Resume to check the destination."
+                    ) from None
                 raise ValidationError(f"Upload returned HTTP {error.code}.") from None
             except (OSError, HTTPException):
                 raise ValidationError(

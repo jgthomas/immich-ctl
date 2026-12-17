@@ -9,6 +9,7 @@ import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from email import policy
 from email.parser import BytesParser
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from pathlib import Path
@@ -64,6 +65,9 @@ class RestoreApplyTest(unittest.TestCase):
         self.lose_cover = False
         self.patches = []
         self.posts = []
+        self.read_failures = []
+        self.upload_failure = None
+        self.committed_failure = {}
         self.lose_upload = False
         self.lose_album = False
         self.truncate_upload = False
@@ -82,14 +86,17 @@ class RestoreApplyTest(unittest.TestCase):
                 pass
 
             def respond(self, body, status=200):
+                if status == 201 and self.path in test.committed_failure:
+                    status = test.committed_failure.pop(self.path)
+                    body = {"message": "private gateway response"}
                 data = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
-            def truncated_response(self):
-                self.send_response(201)
+            def truncated_response(self, status=201):
+                self.send_response(status)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 self.wfile.write(b"20\r\n{")
@@ -102,6 +109,20 @@ class RestoreApplyTest(unittest.TestCase):
                 elif path == "/api/users/me":
                     self.respond({"id": test.owner})
                 elif path.startswith("/api/assets/"):
+                    if test.read_failures:
+                        failure = test.read_failures.pop(0)
+                        if failure == "truncated":
+                            self.truncated_response(200)
+                        elif failure == "short":
+                            body = json.dumps(test.assets[path.rsplit("/", 1)[-1]]).encode()
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body[: len(body) // 2])
+                            self.close_connection = True
+                        else:
+                            self.respond({}, failure)
+                        return
                     self.respond(
                         {**test.assets[path.rsplit("/", 1)[-1]], **test.asset_detail_override}
                     )
@@ -147,6 +168,9 @@ class RestoreApplyTest(unittest.TestCase):
                 test.posts.append(self.path)
                 identity = str(uuid4())
                 if self.path == "/api/assets":
+                    if test.upload_failure:
+                        self.respond({"message": "private gateway response"}, test.upload_failure)
+                        return
                     header = f"Content-Type: {self.headers['Content-Type']}\r\n\r\n"
                     message = BytesParser(policy=policy.default).parsebytes(header.encode() + body)
                     parts = {
@@ -736,6 +760,115 @@ class RestoreApplyTest(unittest.TestCase):
                 ).fetchone(),
                 (0,),
             )
+
+    def incomplete_assets(self):
+        with closing(sqlite3.connect(self.state.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT * FROM restore_complete").fetchall(), [])
+            return dict(
+                db.execute("SELECT source, destination FROM restore_ids WHERE kind='asset'")
+            )
+
+    @patch("immich_ctl.folder_validate.time.sleep")
+    def test_truncated_verification_read_retries_without_repeating_upload(self, sleep):
+        self.add_asset("retry.jpg")
+        self.read_failures = ["truncated", 503]
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(1,), (2,)])
+        self.assertFalse(self.read_failures)
+        self.assertEqual(self.posts, ["/api/assets"])
+
+    @patch("immich_ctl.folder_validate.time.sleep")
+    def test_short_content_length_retries_only_verification(self, sleep):
+        self.add_asset("short.jpg")
+        self.read_failures = ["short"]
+        code, _, error = self.apply()
+        self.assertEqual(code, 0, error)
+        sleep.assert_called_once_with(1)
+        self.assertEqual(self.posts, ["/api/assets"])
+
+    @patch("immich_ctl.folder_validate.time.sleep")
+    def test_verification_retry_exhaustion_recovers_without_duplicate(self, sleep):
+        self.add_asset("retry.jpg")
+        self.read_failures = [429, 500, "truncated"]
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Connection failed", error)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertFalse(self.read_failures)
+        self.assertEqual(self.incomplete_assets(), {})
+        self.assertEqual(len(self.assets), 1)
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts, ["/api/assets"])
+
+    @patch("immich_ctl.folder_validate.time.sleep")
+    def test_upload_errors_stop_after_one_attempt(self, sleep):
+        self.add_asset("pending.jpg")
+        for status in (401, 403, 429, 500, 502, 503, 504):
+            with self.subTest(status=status):
+                self.posts.clear()
+                self.upload_failure = status
+                code, _, error = self.apply()
+                self.assertEqual(code, 1)
+                self.assertIn(f"HTTP {status}", error)
+                if status in (401, 403):
+                    self.assertIn("credentials and permissions", error)
+                elif status == 429:
+                    self.assertIn("rate limited", error)
+                else:
+                    self.assertIn("Outcome unknown. Resume", error)
+                self.assertNotIn("private gateway response", error)
+                self.assertNotIn("test-token", error)
+                self.assertEqual(self.posts, ["/api/assets"])
+                self.assertEqual(self.incomplete_assets(), {})
+                self.assertFalse(self.assets)
+                sleep.assert_not_called()
+        self.upload_failure = None
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(len(self.assets), 1)
+
+    def test_gateway_errors_after_committed_upload_and_album(self):
+        source = self.add_asset("delayed.jpg")
+        album = self.add_album("Delayed", [source])
+        self.committed_failure = {"/api/assets": 502, "/api/albums": 504}
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 502", error)
+        self.assertNotIn("private gateway response", error)
+        self.assertEqual(self.incomplete_assets(), {})
+        self.assertEqual(self.posts, ["/api/assets"])
+        (destination,) = self.assets
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 504", error)
+        self.assertNotIn("private gateway response", error)
+        self.assertEqual(self.incomplete_assets(), {source: destination})
+        (target,) = self.albums
+        code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn(f"Creation outcome unknown for source album {album}", error)
+        self.assertEqual(self.apply("--adopt-album", target)[0], 0)
+        self.assertEqual(self.posts, ["/api/assets", "/api/albums"])
+
+    def test_timeout_after_second_upload_retains_first_mapping(self):
+        first, second = sorted([str(uuid4()), str(uuid4())])
+        self.add_asset("first.jpg", identity=first)
+        self.add_asset("second.jpg", identity=second)
+        read = HTTPResponse.read
+
+        def timeout(response, *args, **kwargs):
+            if response.status == 201 and len(self.assets) == 2:
+                raise TimeoutError("private timeout detail")
+            return read(response, *args, **kwargs)
+
+        with patch.object(HTTPResponse, "read", timeout):
+            code, _, error = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("Upload outcome unknown", error)
+        self.assertNotIn("private timeout detail", error)
+        first_id, _ = self.assets
+        self.assertEqual(self.incomplete_assets(), {first: first_id})
+        self.assertEqual(self.apply()[0], 0)
+        self.assertEqual(self.posts, ["/api/assets", "/api/assets"])
 
     def test_truncated_write_responses_keep_progress_recoverable(self):
         source = self.add_asset("still.jpg")

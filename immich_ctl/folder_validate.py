@@ -12,6 +12,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -74,6 +75,9 @@ class Client:
             with self.opener.open(request, timeout=self.timeout) as response:
                 if response.status != 200:
                     raise ValidationError(f"Unexpected HTTP status {response.status}.")
+                # HTTPResponse decrements length while reading. A bounded read
+                # can return early at EOF without raising IncompleteRead.
+                expected = getattr(response, "length", None)
                 payload = response.read(RESPONSE_LIMIT + 1)
         except HTTPError as error:
             status = error.code
@@ -88,7 +92,7 @@ class Client:
                 f"Immich returned HTTP {status}; check the URL and API key permissions "
                 "(user.read, asset.read, album.read)."
             ) from None
-        except (URLError, OSError):
+        except (URLError, OSError, HTTPException):
             raise TemporaryFailure(
                 "Connection failed; check the URL, network and TLS certificate."
             ) from None
@@ -96,6 +100,8 @@ class Client:
             raise ValidationError("Invalid connection configuration.") from None
         if len(payload) > RESPONSE_LIMIT:
             raise ValidationError("Immich response exceeds 16 MiB; validation is incomplete.")
+        if isinstance(expected, int) and len(payload) < expected:
+            raise TemporaryFailure("Connection failed before the full response arrived.")
         try:
             return json.loads(payload)
         except (ValueError, UnicodeError):

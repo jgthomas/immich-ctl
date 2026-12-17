@@ -8,6 +8,7 @@ import os
 import sqlite3
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -187,19 +188,20 @@ class ScalingTests(unittest.TestCase):
             ):
                 self.assertEqual(client.read("/users/me"), {})
                 self.assertEqual(request.call_count, 3)
-        for code in (301, 400, 401, 403, 404, 422):
+        for code in (300, 301, 400, 401, 403, 404, 422):
             failure = HTTPError("https://example", code, "secret", {}, io.BytesIO())
             with (
                 self.subTest(code=code),
                 patch.object(client.opener, "open", side_effect=failure) as request,
             ):
-                with self.assertRaises(validation.ValidationError):
+                expected = "Redirect refused" if code < 400 else f"HTTP {code}"
+                with self.assertRaisesRegex(validation.ValidationError, expected):
                     client.read("/users/me")
                 self.assertEqual(request.call_count, 1)
         with patch.object(
             client.opener, "open", return_value=fixtures.Response(b"not json")
         ) as request:
-            with self.assertRaises(validation.ValidationError):
+            with self.assertRaisesRegex(validation.ValidationError, "valid JSON"):
                 client.read("/users/me")
             self.assertEqual(request.call_count, 1)
 
@@ -232,16 +234,66 @@ class ScalingTests(unittest.TestCase):
         self.assertNotIn("private server body", progress)
         self.assertNotIn(self.fixture.key, progress)
 
+    def test_interrupted_reads_preserve_request_and_bounds(self):
+        client = validation.Client("https://example/api", "key", 12)
+        for path, body in [("/users/me", None), ("/search/metadata", {"size": 10})]:
+            response = fixtures.BoundedResponse(b"{}", validation.RESPONSE_LIMIT)
+            with (
+                self.subTest(path=path),
+                patch.object(
+                    client.opener, "open", side_effect=[IncompleteRead(b"secret"), response]
+                ) as request,
+            ):
+                self.assertEqual(client.read(path, body), {})
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual(response.read_sizes, [validation.RESPONSE_LIMIT + 1])
+                for call in request.call_args_list:
+                    self.assertEqual(call.kwargs["timeout"], 12)
+                    (sent,) = call.args
+                    self.assertEqual(sent.full_url, client.server + path)
+                    self.assertEqual(sent.get_method(), "GET" if body is None else "POST")
+                    self.assertEqual(sent.get_header("Accept"), "application/json")
+                    if body is None:
+                        self.assertIsNone(sent.data)
+                    else:
+                        self.assertEqual(sent.get_header("Content-type"), "application/json")
+                        self.assertEqual(json.loads(sent.data), body)
+
     def test_retry_limit_backoff_interrupts_and_read_timeout(self):
         client = validation.Client("https://example/api", "key", 0.5)
+        progress = []
+        client.progress = progress.append
         with patch.object(client.opener, "open", side_effect=TimeoutError("secret")) as request:
             with self.assertRaisesRegex(validation.ValidationError, "Connection failed"):
                 client.read("/users/me")
             self.assertEqual(request.call_count, 3)
             self.assertEqual([c.kwargs["timeout"] for c in request.call_args_list], [0.5] * 3)
             self.assertEqual([c.args for c in self.sleep.call_args_list], [(1,), (2,)])
+            self.assertEqual(len(progress), 2)
+            for message in progress:
+                self.assertIn("retrying", message)
+        with patch.object(client.opener, "open", side_effect=ValueError("secret")) as request:
+            with self.assertRaisesRegex(
+                validation.ValidationError, "Invalid connection configuration"
+            ):
+                client.read("/users/me")
+            self.assertEqual(request.call_count, 1)
         with patch.object(client.opener, "open", side_effect=KeyboardInterrupt) as request:
             with self.assertRaises(KeyboardInterrupt):
+                client.read("/users/me")
+            self.assertEqual(request.call_count, 1)
+
+    def test_read_errors_report_final_status(self):
+        client = validation.Client("https://example/api", "key", 30)
+        failures = [HTTPError(client.server, 429, "secret", {}, io.BytesIO()) for _ in range(3)]
+        with patch.object(client.opener, "open", side_effect=failures) as request:
+            with self.assertRaisesRegex(validation.TemporaryFailure, "HTTP 429"):
+                client.read("/users/me")
+            self.assertEqual(request.call_count, 3)
+        response = fixtures.Response(b"")
+        response.status = 204
+        with patch.object(client.opener, "open", return_value=response) as request:
+            with self.assertRaisesRegex(validation.ValidationError, "Unexpected HTTP status 204"):
                 client.read("/users/me")
             self.assertEqual(request.call_count, 1)
 

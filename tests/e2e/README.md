@@ -66,6 +66,12 @@ already present, even if server deduplication would hide the extra request.
 | Cover written before recording verification | Recheck the saved cover and record it. The fixture changes the initial thumbnail before adoption to force a real update. |
 | Before marking the full restore complete | Change a verified album cover. Resume must report the conflict, preserve the changed cover and leave the journal incomplete. Restore the original cover and resume successfully. |
 
+After the fourth upload, the test stops the destination Immich service and
+runs the CLI while the server is unavailable. The attempt must leave the three
+saved mappings intact and the journal incomplete. The test brings Immich back
+on the same loopback port with its database and media intact. Recovery must
+rediscover the fourth original without uploading it again.
+
 The final resume and a further repeat use the ordinary CLI. Both must report
 zero uploads and preserve all asset, stack and album IDs, original bytes,
 metadata and relationships. These crashes occur between requests. They do

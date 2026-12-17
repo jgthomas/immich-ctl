@@ -946,6 +946,13 @@ albums still match. Keep that file after a successful run if you may repeat
 the restore. A new state file represents a new run and can create new albums
 even when names match those already on the destination.
 
+Temporary connection failures, truncated HTTP responses and HTTP 429,
+500, 502, 503 or 504 on reads get up to three attempts. Uploads and other
+writes are sent once. For HTTP 401 or 403, check the destination credentials
+and permissions. For HTTP 429, wait before resuming. After an outage or
+timeout, resume once the destination is healthy. An upload may have succeeded
+even if the response failed. Resume checks the destination by checksum first.
+
 If album creation was interrupted and its outcome is unknown, inspect the
 destination before resuming. If the album exists, add `--adopt-album DESTINATION_ID`
 to verify and record it. If you have confirmed that no album was created,
