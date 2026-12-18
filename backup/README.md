@@ -2,7 +2,7 @@
 
 Use `immich-archiver` separately for originals and sidecars. Pair each account's
 archive with a snapshot from that same account. Keep the snapshots outside
-the archive directory. The [recovery runbook](../restore/RECOVERY.md) explains
+the archive directory. The [recovery runbook](../restore/RUNBOOK.md) explains
 how to verify the pair offline.
 
 Run the examples from the repository root. See [account setup](../README.md#account-setup)

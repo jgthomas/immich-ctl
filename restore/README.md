@@ -1,6 +1,6 @@
 # Immich restore commands
 
-For step-by-step instructions, follow the [Immich recovery runbook](RECOVERY.md).
+For step-by-step instructions, follow the [Immich recovery runbook](RUNBOOK.md).
 Start with [individual accounts](#preview-or-apply-a-backup-restore), then
 [reconcile shared albums](#preview-or-apply-shared-album-recovery).
 
