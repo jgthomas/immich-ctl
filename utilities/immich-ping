@@ -10,6 +10,10 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+# Direct checkout execution. Installed scripts use the packaged modules.
+if Path(__file__).parent.name == "utilities":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from immich_ctl.config import ConfigError as PingError
 from immich_ctl.config import load_config as load_account
 

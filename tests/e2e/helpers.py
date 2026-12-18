@@ -98,7 +98,7 @@ class Account:
     def snapshot(self, label):
         folder = self.work / label
         folder.mkdir()
-        cli(self.work, "immich-snapshot", "--config", self.config, "--output-dir", folder)
+        cli(self.work, "backup/immich-snapshot", "--config", self.config, "--output-dir", folder)
         (path,) = folder.glob("*.json")
         return path, json.loads(path.read_text())
 

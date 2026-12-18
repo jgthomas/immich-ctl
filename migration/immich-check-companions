@@ -2,6 +2,11 @@
 """Check extracted videos against identifier-matched still metadata, read-only."""
 
 import sys
+from pathlib import Path
+
+# Direct checkout execution. Installed scripts use the packaged modules.
+if Path(__file__).parent.name == "migration":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from immich_ctl.companion_check import main
 

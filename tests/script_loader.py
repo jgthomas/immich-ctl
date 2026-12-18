@@ -12,7 +12,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 def load_script(name: str) -> ModuleType:
     """Load a repository script as a module so tests can patch its dependencies."""
     module_name = name.replace("-", "_")
-    loader = importlib.machinery.SourceFileLoader(module_name, str(PROJECT_ROOT / name))
+    directories = ("migration", "backup", "restore", "utilities")
+    (path,) = (
+        PROJECT_ROOT / folder / name
+        for folder in directories
+        if (PROJECT_ROOT / folder / name).is_file()
+    )
+    loader = importlib.machinery.SourceFileLoader(module_name, str(path))
     spec = importlib.util.spec_from_loader(module_name, loader)
     if spec is None:
         raise ImportError(f"Cannot load script: {name}")

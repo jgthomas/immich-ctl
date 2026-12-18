@@ -2,6 +2,11 @@
 """Validate extracted media and JSON sidecars against Immich without changing either."""
 
 import sys
+from pathlib import Path
+
+# Direct checkout execution. Installed scripts use the packaged modules.
+if Path(__file__).parent.name == "migration":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from immich_ctl.folder_validate import main
 

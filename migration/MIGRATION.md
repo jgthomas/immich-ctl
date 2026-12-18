@@ -1,7 +1,7 @@
 # Google Photos to Immich migration runbook
 
 Use this to migrate a Google Takeout export one year at a time and verify
-what arrived in Immich. Check the [requirements](README.md#requirements)
+what arrived in Immich. Check the [requirements](../README.md#requirements)
 before starting.
 
 Run from the repository root in Bash, using all ZIP parts from the same export.
@@ -9,7 +9,7 @@ Run from the repository root in Bash, using all ZIP parts from the same export.
 Add `--dry-run` to extraction, recovery or repair commands to preview local changes.
 Work on one account at a time. For every server command, use the INI file
 containing the Immich server URL and that account's API key. See
-[Test Immich credentials](README.md#test-immich-credentials) for setup.
+[account setup](../README.md#account-setup) for setup.
 
 ## 1. Set the year, paths and account
 
@@ -33,8 +33,8 @@ Check candidate counts, albums and numbered
 files with suffixes like `(1)` before the extension, such as `IMG_0009(1).PNG`.
 
 ```bash
-./immich-takeout query --date-range "$trial_year" "${archives[@]}"
-./immich-takeout audit "${archives[@]}"
+./migration/immich-takeout query --date-range "$trial_year" "${archives[@]}"
+./migration/immich-takeout audit "${archives[@]}"
 ```
 
 ## 3. Extract the year
@@ -42,7 +42,7 @@ files with suffixes like `(1)` before the extension, such as `IMG_0009(1).PNG`.
 Keep the generated media and JSON sidecars together.
 
 ```bash
-./immich-takeout extract --date-range "$trial_year" \
+./migration/immich-takeout extract --date-range "$trial_year" \
   --output "$normal_extract" "${archives[@]}"
 ```
 
@@ -53,11 +53,11 @@ Preview with
 with unknown dates can belong to other years.
 
 ```bash
-./immich-takeout recover --date-range "$trial_year" --extracted "$normal_extract" \
+./migration/immich-takeout recover --date-range "$trial_year" --extracted "$normal_extract" \
   --output "$recovered_edits" "${archives[@]}"
 recovery_inputs=(--extracted "$normal_extract")
 if [[ -d "$recovered_edits" ]]; then recovery_inputs+=(--extracted "$recovered_edits"); fi
-./immich-takeout recover-numbered --date-range "$trial_year" \
+./migration/immich-takeout recover-numbered --date-range "$trial_year" \
   "${recovery_inputs[@]}" \
   --output "$recovered_numbered" "${archives[@]}"
 ```
@@ -76,7 +76,7 @@ for folder in "$normal_extract" "$recovered_edits" "$recovered_numbered" "$recov
   folders+=("$folder")
   inputs+=(--extracted "$folder")
 done
-./immich-takeout reconcile --date-range "$trial_year" "${inputs[@]}" \
+./migration/immich-takeout reconcile --date-range "$trial_year" "${inputs[@]}" \
   "${archives[@]}" > "/tmp/immich-$trial_year-reconcile.txt" 2>&1
 ```
 
@@ -94,10 +94,10 @@ Live Photos. Rebuild the step 5 folder arguments after adding a folder.
 
 ```bash
 for folder in "${folders[@]}"; do
-  ./immich-repair-filetypes "$folder" --manifest "${folder}-filetypes.json" || break
-  ./immich-repair-filenames "$folder" || break
+  ./migration/immich-repair-filetypes "$folder" --manifest "${folder}-filetypes.json" || break
+  ./migration/immich-repair-filenames "$folder" || break
 done
-./immich-check-companions "${folders[@]}" --json \
+./migration/immich-check-companions "${folders[@]}" --json \
   > "/tmp/immich-$trial_year-companions.json" \
   2> "/tmp/immich-$trial_year-companions-progress.txt"
 ```
@@ -115,9 +115,9 @@ before proceeding. The uploader does not enforce audit results.
 ```bash
 album_args=()
 if [[ -f "$album_map" ]]; then album_args=(--album-map "$album_map"); fi
-./immich-takeout reconcile --date-range "$trial_year" "${inputs[@]}" \
+./migration/immich-takeout reconcile --date-range "$trial_year" "${inputs[@]}" \
   "${album_args[@]}" "${archives[@]}" > "/tmp/immich-$trial_year-reconcile.txt" 2>&1
-./immich-takeout audit --date-range "$trial_year" --config "$config" \
+./migration/immich-takeout audit --date-range "$trial_year" --config "$config" \
   "${inputs[@]}" "${archives[@]}" > "/tmp/immich-$trial_year-upload-audit.txt" 2>&1
 ```
 
@@ -128,7 +128,7 @@ These previews contact Immich but upload no media.
 
 ```bash
 for folder in "${folders[@]}"; do
-  ./immich-upload-folder "$folder" --config "$config" --dry-run || break
+  ./migration/immich-upload-folder "$folder" --config "$config" --dry-run || break
 done
 ```
 
@@ -139,7 +139,7 @@ continuing with the remaining folders. Don't blindly retry an upload.
 
 ```bash
 for folder in "${folders[@]}"; do
-  ./immich-upload-folder "$folder" --config "$config" || break
+  ./migration/immich-upload-folder "$folder" --config "$config" || break
 done
 ```
 
@@ -151,7 +151,7 @@ video playback. A checksum match alone does not verify their presentation.
 
 ```bash
 for folder in "${folders[@]}"; do
-  ./immich-validate-folder "$folder" --config "$config" \
+  ./migration/immich-validate-folder "$folder" --config "$config" \
     > "/tmp/${folder##*/}-validation.txt" 2>&1
 done
 ```

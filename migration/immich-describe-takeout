@@ -3,9 +3,14 @@
 
 import argparse
 import json
+import sys
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
+
+# Direct checkout execution. Installed scripts use the packaged modules.
+if Path(__file__).parent.name == "migration":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from immich_ctl.takeout import (
     capture_year,  # noqa: F401 -- retained for script callers

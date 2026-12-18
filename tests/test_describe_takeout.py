@@ -13,7 +13,7 @@ from pathlib import Path
 from immich_ctl import takeout as metadata
 from tests.script_loader import PROJECT_ROOT, load_script
 
-SCRIPT = PROJECT_ROOT / "immich-describe-takeout"
+SCRIPT = PROJECT_ROOT / "migration/immich-describe-takeout"
 takeout = load_script("immich-describe-takeout")
 inspect_archives = takeout.inspect_archives
 

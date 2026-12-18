@@ -85,7 +85,7 @@ class SingleAccount(unittest.TestCase):
             error = run(
                 self.work,
                 sys.executable,
-                ROOT / "immich-restore",
+                ROOT / "restore/immich-restore",
                 "--archive",
                 self.archive,
                 "--snapshot",
@@ -168,7 +168,7 @@ class SingleAccount(unittest.TestCase):
 
         # The destination has four originals but only three have saved IDs.
         server.compose("stop", "immich-server")
-        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        error = run(self.work, sys.executable, ROOT / "restore/immich-restore", *args, expected=1)
         self.assertIn("Connection failed", error)
         self.assertNotIn("Traceback", error)
         self.assertEqual(journal(), saved)
@@ -186,7 +186,7 @@ class SingleAccount(unittest.TestCase):
         with closing(sqlite3.connect(state)) as db, db:
             db.execute("""CREATE TRIGGER fail_asset BEFORE INSERT ON restore_ids
                        WHEN NEW.kind='asset' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END""")
-        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        error = run(self.work, sys.executable, ROOT / "restore/immich-restore", *args, expected=1)
         self.assertIn("simulated write failure", error)
         self.assertEqual(journal(), saved)
         _, accepted = dest.snapshot("after-write-failure")
@@ -206,7 +206,9 @@ class SingleAccount(unittest.TestCase):
 
         def pending(saved):
             (source,) = [k for k, v in saved["album"].items() if v is None]
-            error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+            error = run(
+                self.work, sys.executable, ROOT / "restore/immich-restore", *args, expected=1
+            )
             self.assertIn(f"Creation outcome unknown for source album {source}", error)
             self.assertEqual(journal(), saved)
             return source
@@ -247,14 +249,14 @@ class SingleAccount(unittest.TestCase):
         )
         # A completed mapping must not let resume skip destination verification.
         dest.api("albums/" + target, dict(albumThumbnailAssetId=other), "PATCH")
-        error = run(self.work, sys.executable, ROOT / "immich-restore", *args, expected=1)
+        error = run(self.work, sys.executable, ROOT / "restore/immich-restore", *args, expected=1)
         self.assertIn(f"Previously verified cover changed for album {target}.", error)
         self.assertEqual(journal(), saved)
         self.assertEqual(dest.api("albums/" + target)["albumThumbnailAssetId"], other)
         dest.api("albums/" + target, dict(albumThumbnailAssetId=cover), "PATCH")
 
         for label in ("resumed", "resumed-repeat"):
-            self.assertIn("(0 uploaded)", cli(self.work, "immich-restore", *args))
+            self.assertIn("(0 uploaded)", cli(self.work, "restore/immich-restore", *args))
             self.assertEqual(journal(complete=True), saved)
             self.assertEqual(self.verify(dest, label), verified)
 
@@ -408,7 +410,7 @@ class SingleAccount(unittest.TestCase):
             args.extend(
                 ["--apply", "--config", dest.config, "--state", self.work / "restore.sqlite"]
             )
-        return cli(self.work, "immich-restore", *args)
+        return cli(self.work, "restore/immich-restore", *args)
 
     def verify(self, dest, label):
         _, data = dest.snapshot(label)

@@ -154,7 +154,7 @@ class Transfer(unittest.TestCase):
         saved = check_state("resumed", True)
         self.assertEqual(partial[self.first], saved[self.first])
         self.verify_original(dest, saved[self.large])
-        self.assertIn("(0 uploaded)", cli(self.work, "immich-restore", *args))
+        self.assertIn("(0 uploaded)", cli(self.work, "restore/immich-restore", *args))
         self.assertEqual(check_state("repeat", True), saved)
 
     def verify_original(self, dest, identity):

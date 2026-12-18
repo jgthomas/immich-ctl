@@ -50,7 +50,7 @@ files. Stop on any failed command before moving on to the next step.
 restore_account() {
     local account="$1"
     shift
-    ./immich-restore --archive "$backup/$account/archive" \
+    ./restore/immich-restore --archive "$backup/$account/archive" \
         --snapshot "$backup/$account/snapshot.json" "$@"
 }
 
@@ -87,8 +87,8 @@ Check the URL and account identity for each key. A successful connection
 alone cannot tell you whether you paired the archives correctly.
 
 ```bash
-./immich-ping --config "$work/first/destination.ini"
-./immich-ping --config "$work/second/destination.ini"
+./utilities/immich-ping --config "$work/first/destination.ini"
+./utilities/immich-ping --config "$work/second/destination.ini"
 ```
 
 Define the apply helper. Run each account separately and check its exit
@@ -132,7 +132,7 @@ Preview offline. Check the owner, participants, roles and contributions
 for each album. Add `--show-mappings` to inspect asset IDs.
 
 ```bash
-./immich-restore-shared --config "$work/recovery.toml"
+./restore/immich-restore-shared --config "$work/recovery.toml"
 ```
 
 **Reuse** means the owner already restored the album. **Create** means
@@ -148,7 +148,7 @@ viewer needs temporary editor rights, review the affected albums and append
 
 ```bash
 apply_shared() {
-    ./immich-restore-shared --config "$work/recovery.toml" \
+    ./restore/immich-restore-shared --config "$work/recovery.toml" \
         --apply --state "$work/shared.sqlite" "$@"
 }
 
@@ -176,8 +176,8 @@ result. Offline preview always describes the plan from the individual journals.
 
 ```bash
 mkdir -p "$work/first/check" "$work/second/check"
-./immich-snapshot --config "$work/first/destination.ini" --output-dir "$work/first/check"
-./immich-snapshot --config "$work/second/destination.ini" --output-dir "$work/second/check"
+./backup/immich-snapshot --config "$work/first/destination.ini" --output-dir "$work/first/check"
+./backup/immich-snapshot --config "$work/second/destination.ini" --output-dir "$work/second/check"
 ```
 
 Record the recovery point, results and unresolved exclusions. This is a media
@@ -194,7 +194,7 @@ first. To repair only a pending grant, use the **album owner's** destination
 INI, substituting the correct account below.
 
 ```bash
-./immich-restore-shared --apply --state "$work/shared.sqlite" \
+./restore/immich-restore-shared --apply --state "$work/shared.sqlite" \
     --recover-viewer "$work/first/destination.ini"
 ```
 

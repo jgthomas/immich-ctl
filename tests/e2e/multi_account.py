@@ -47,7 +47,9 @@ class MultiAccount(unittest.TestCase):
                 exports[name] = (archive, path)
             source.compose("stop")
             for name, (archive, path) in exports.items():
-                preview = cli(self.work, "immich-restore", "--archive", archive, "--snapshot", path)
+                preview = cli(
+                    self.work, "restore/immich-restore", "--archive", archive, "--snapshot", path
+                )
                 self.assertIn(f"{COUNTS[name]} checksum-verified originals", preview)
                 for title, desc, owner, _, members in ALBUMS:
                     identity = self.album_ids[desc]
@@ -95,7 +97,7 @@ class MultiAccount(unittest.TestCase):
             # albums unshared. A later full run can reuse the same shared state.
             partial = cli(
                 self.work,
-                "immich-restore-shared",
+                "restore/immich-restore-shared",
                 "--config",
                 config,
                 "--apply",
@@ -117,7 +119,7 @@ class MultiAccount(unittest.TestCase):
             for stage in ("shared", "resumed"):
                 output = cli(
                     self.work,
-                    "immich-restore-shared",
+                    "restore/immich-restore-shared",
                     "--config",
                     config,
                     "--apply",
@@ -132,7 +134,9 @@ class MultiAccount(unittest.TestCase):
                     self.assertEqual(current, previous)
                 previous = current
             dest.compose("stop")
-            plan = cli(self.work, "immich-restore-shared", "--config", config, "--show-mappings")
+            plan = cli(
+                self.work, "restore/immich-restore-shared", "--config", config, "--show-mappings"
+            )
             self.assertEqual(plan.count("Excluded 1 trashed album member"), 2, plan)
             self.assertEqual(plan.count("  Create as "), 4, plan)
             self.assertEqual(plan.count("  Reuse "), 2, plan)
@@ -173,7 +177,7 @@ class MultiAccount(unittest.TestCase):
         state = self.work / "shared.sqlite"
         base = ["--config", config, "--apply", "--state", state, "--album-id"]
         holiday = [*base, self.album_ids["holiday"], "--allow-temporary-editor"]
-        command = "immich-restore-shared"
+        command = "restore/immich-restore-shared"
 
         def crash(point, *args):
             run(
@@ -315,7 +319,7 @@ class MultiAccount(unittest.TestCase):
             archive, path = exports[name]
             output = cli(
                 self.work,
-                "immich-restore",
+                "restore/immich-restore",
                 "--archive",
                 archive,
                 "--snapshot",

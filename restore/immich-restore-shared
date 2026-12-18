@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Preview or apply shared album recovery from completed account restores."""
+
+import sys
+from pathlib import Path
+
+# Direct checkout execution. Installed scripts use the packaged modules.
+if Path(__file__).parent.name == "restore":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from immich_ctl.restore_shared import main
+
+if __name__ == "__main__":
+    sys.exit(main())

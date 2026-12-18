@@ -2,3 +2,7 @@ include account.example.ini
 include check
 include Makefile
 recursive-include tests *.py
+recursive-include migration *.md
+recursive-include backup *.md
+recursive-include restore *.md
+recursive-include utilities *.md
