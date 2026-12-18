@@ -48,9 +48,10 @@ Keep the generated media and JSON sidecars together.
 
 ## 4. Recover omitted edits and ordinary numbered files separately
 
-Preview with
-`--dry-run` if needed. A `recover: 0` result needs no extraction. Unresolved files
-with unknown dates can belong to other years.
+Preview with `--dry-run` if needed. A `recover: 0` result needs no extraction. Unresolved files
+with unknown dates can belong to other years. For unresolved items, check
+the rules for [numbered edits](TROUBLESHOOTING.md#recover-omitted-numbered-edits)
+and [ordinary numbered files](TROUBLESHOOTING.md#recover-omitted-numbered-files).
 
 ```bash
 ./migration/immich-takeout recover --date-range "$trial_year" --extracted "$normal_extract" \
@@ -82,15 +83,13 @@ done
 
 ## 6. Resolve findings and repair file types and filenames
 
-Use [fixes and recovery](README.md#fixes-and-recovery)
-for album names and manual recovery. If reconciliation or the upload audit flags
-identical files carrying album memberships, see [Consolidate byte-identical album copies](README.md#consolidate-byte-identical-album-copies).
-Record accepted uncertainties. These repairs change the local extraction, preserving
-media bytes.
+Use the [troubleshooting guide](TROUBLESHOOTING.md) to match each finding
+to a procedure. Resolve [duplicate album names](TROUBLESHOOTING.md#separate-duplicate-album-names)
+and [inspect individual files](TROUBLESHOOTING.md#extract-individual-files-for-manual-review)
+as needed. Record any uncertainties you accept.
 
-After these repairs, use [companion recovery](README.md#recover-omitted-companion-videos)
-for omitted motion clips, primarily the short videos that accompany iOS
-Live Photos. Rebuild the step 5 folder arguments after adding a folder.
+The following repairs update local filenames and sidecars while preserving
+media bytes. Run the companion check after the repairs succeed.
 
 ```bash
 for folder in "${folders[@]}"; do
@@ -102,14 +101,17 @@ done
   2> "/tmp/immich-$trial_year-companions-progress.txt"
 ```
 
-Review the [extracted companion check](README.md#check-extracted-companion-metadata)
-before uploading. Exit code `2` means the check completed with findings to review.
-Exit code `1` means the check failed to complete.
+Review the [companion check](TROUBLESHOOTING.md#check-extracted-companion-metadata).
+Exit code `2` means there are findings to review. Exit code `1` means the
+check failed. [Recover missing motion clips](TROUBLESHOOTING.md#recover-omitted-companion-videos)
+as needed. Repeat step 5 after adding a folder.
 
 ## 7. Repeat reconciliation and audit the prepared upload folders
 
-Reuse the album
-mapping if one was created. Resolve or explicitly accept findings in both reports
+Reuse any album mapping. If identical files carry album memberships,
+[check whether you can consolidate them](TROUBLESHOOTING.md#consolidate-byte-identical-album-copies)
+and repeat this step after any changes.
+Resolve or explicitly accept findings in both reports
 before proceeding. The uploader does not enforce audit results.
 
 ```bash
@@ -134,8 +136,8 @@ done
 
 ## 9. Upload each prepared folder
 
-If a command fails, inspect its log before
-continuing with the remaining folders. Don't blindly retry an upload.
+If a command fails, [review the upload log](TROUBLESHOOTING.md#review-upload-behaviour-and-logs)
+and validate what arrived before retrying or continuing.
 
 ```bash
 for folder in "${folders[@]}"; do
@@ -156,4 +158,5 @@ for folder in "${folders[@]}"; do
 done
 ```
 
-Keep the ZIPs and Google Photos until independent backup and restore testing are complete.
+[Investigate validation findings](TROUBLESHOOTING.md#investigate-validation-findings)
+before marking the year complete. Keep the ZIPs and Google Photos until independent backup and restore testing are complete.

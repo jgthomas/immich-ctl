@@ -5,7 +5,7 @@ rebuild libraries from local backups.
 
 | Workflow | Where to start |
 | --- | --- |
-| [Migration](migration/README.md) | [Import a Google Takeout export one year at a time](migration/MIGRATION.md) |
+| [Migration](migration/README.md) | [Import a Google Takeout export one year at a time](migration/RUNBOOK.md) |
 | [Backup](backup/README.md) | [Save a snapshot](backup/README.md#snapshot-assets-and-album-memberships) alongside each account’s `immich-archiver` export |
 | [Restore](restore/README.md) | [Recover libraries and shared albums from a local backup](restore/RECOVERY.md) |
 | [Utilities](utilities/README.md) | [Test credentials](utilities/README.md#test-immich-credentials) or [create an album](utilities/README.md#create-an-album-and-add-existing-photos) |
