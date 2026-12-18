@@ -1,12 +1,100 @@
 # Backup and snapshots
 
-Use `immich-archiver` separately for originals and sidecars. Pair each account's
-archive with a snapshot from that same account. Keep the snapshots outside
-the archive directory. The [recovery runbook](../restore/RUNBOOK.md) explains
-how to verify the pair offline.
+Use `immich-backup` to coordinate snapshots and incremental downloads.
+Use [immich-snapshot](#snapshot-assets-and-album-memberships) on its own
+for an inventory without media. For recovery, follow the
+[restore runbook](../restore/RUNBOOK.md).
 
-Run the examples from the repository root. See [account setup](../README.md#account-setup)
-for commands that connect to Immich.
+## Back up accounts
+
+Run commands from the repository root on Linux with `findmnt` and stock
+`immich-archiver` on PATH. Use the same archiver version for repeat runs
+(initial target v0.1.10). The backup command never installs or updates it.
+
+Copy [backup.example.toml](backup.example.toml) to
+`~/.config/immich-ctl/backup.toml`. Edit the account sections to match the
+[source INIs](../README.md#account-setup). Use the user ID printed by
+`./utilities/immich-ping --config /path/to/account.ini` for each account.
+Paths to INIs resolve from the TOML directory. Add a third section if needed.
+Use a distinct directory and user ID for every account. Only explicitly
+listed accounts run. Keep credentials outside the backup.
+
+The configured root must already exist directly under the mount point.
+The command checks its filesystem UUID and takes an exclusive lock on the
+root directory. Before starting the exporter it rejects symlinks and nested
+directories on other filesystems inside the archive. The 20 GiB default
+is a minimum free-space check before each download and snapshot. Allow enough additional space for the entire download. The
+check cannot reserve space or stop an in-flight download.
+
+```bash
+config="$HOME/.config/immich-ctl/backup.toml"
+./backup/immich-backup --config "$config" --dry-run
+```
+
+Dry run contacts Immich to check identities and invokes the archiver in
+preview mode. It skips snapshot collection and writes no backup files.
+Add `--account first` to any command to limit it to one configured label.
+
+For the initial monitored backup, follow the downloads with offline verification.
+
+```bash
+./backup/immich-backup --config "$config" --verify
+```
+
+For routine incremental updates and separate monthly verification, use
+these commands independently. Scheduling is separate.
+
+```bash
+./backup/immich-backup --config "$config"
+./backup/immich-backup --config "$config" --verify-only
+```
+
+Use `--refresh-sidecars` manually when needed. It asks the archiver to
+rewrite existing sidecars as part of an incremental download. Ordinary
+runs leave existing matching pairs alone. Neither mode prunes old media,
+sidecars or snapshots. Each account exports its own originals. Shared album
+membership comes from the snapshots.
+
+## Reading the result
+
+All selected snapshots are collected before sequential archiver runs.
+Choose a quiet period because source changes can still occur between
+requests. After each download the coordinator checks that every active
+owned asset in the snapshot has a matching sidecar and original file.
+This catches incomplete exports even if the archiver exits successfully,
+including missed pages on servers that only return cursor pagination.
+A failure preserves the previous successful snapshot reference. The check
+reads sidecars but leaves hashing media contents to full verification.
+
+Each account directory contains the following files.
+
+- `archive/` holds original files and adjacent JSON sidecars.
+- `snapshots/` holds timestamped inventories, including any taken before
+  a failed download.
+- `backup-status.json` records the source user ID, latest attempt, last
+  successful download and last successful verification. Each update
+  replaces the status file atomically.
+
+Use `last_success.snapshot` relative to the account directory to locate the
+latest completed export. Check `last_verification_attempt` for failures and
+`last_verified.snapshot` for the last passing inventory. A successful
+download alone does not establish integrity. A failed verification leaves
+the previous verification record intact. All snapshots share one evolving
+archive, so an older record cannot guarantee that the files are unchanged.
+
+Verification uses the individual restore preview to check active owned
+originals, their checksums, sidecars and relationships against the recorded
+snapshot. It also checks the snapshot's SHA-256 digest. Deferred relationships
+such as mixed-owner albums still need the shared recovery step.
+`--verify-only` requires no credentials, server or archiver. It writes its
+result to the status file, so the volume must be writable.
+
+Exit status 0 means all selected operations succeeded. A source or exporter
+failure skips the affected account and returns a nonzero status after the
+remaining accounts run. Storage and configuration errors can stop the whole
+run. After an interruption, check the drive and rerun the same command.
+A nonempty account directory without a matching status file requires
+investigation before reuse. Keep the existing archive and snapshots intact.
 
 ## Snapshot assets and album memberships
 
@@ -68,3 +156,13 @@ are outside the snapshot's scope. Live Photo links, album covers, and stack
 members refer to source asset IDs. Those IDs remain in the manifest even
 if the referenced assets fall outside the snapshot scope. See the
 [restore reference](../restore/README.md) for the relationships it can recreate.
+
+## Testing before an upgrade
+
+Run [the backup E2E suite](../tests/e2e/README.md#backup-orchestration-make-test-e2e-backup)
+with `make test-e2e-backup`. It uses disposable local Immich accounts.
+Immich v3.4.2 and stock immich-archiver v0.1.10 passed the 1,001-original
+test. The server returned `nextPage` for the archiver's page-based request
+and supported cursor-based requests from the snapshot command. Repeat the
+test when changing versions. An export that stops at 1,000 assets on a
+larger account warrants checking pagination before relying on that backup.

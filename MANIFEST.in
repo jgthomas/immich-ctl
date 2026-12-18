@@ -6,3 +6,4 @@ recursive-include migration *.md
 recursive-include backup *.md
 recursive-include restore *.md
 recursive-include utilities *.md
+include backup/backup.example.toml

@@ -1,0 +1,15 @@
+[backup]
+root = "/run/media/james/bcdf1c0d-9627-46e4-8acd-bb8301709714/ImmichBackup"
+filesystem_uuid = "bcdf1c0d-9627-46e4-8acd-bb8301709714"
+minimum_free_gib = 20
+
+# Use the source account's user ID from immich-ping. INI paths are relative to this file.
+[accounts.first]
+config = "first.ini"
+directory = "first"
+user_id = "REPLACE_WITH_FIRST_USER_UUID"
+
+[accounts.second]
+config = "second.ini"
+directory = "second"
+user_id = "REPLACE_WITH_SECOND_USER_UUID"

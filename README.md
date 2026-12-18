@@ -6,7 +6,7 @@ rebuild libraries from local backups.
 | Workflow | Where to start |
 | --- | --- |
 | [Migration](migration/README.md) | [Import a Google Takeout export one year at a time](migration/RUNBOOK.md) |
-| [Backup](backup/README.md) | [Save a snapshot](backup/README.md#snapshot-assets-and-album-memberships) alongside each account’s `immich-archiver` export |
+| [Backup](backup/README.md) | [Back up accounts and verify originals](backup/README.md#back-up-accounts) |
 | [Restore](restore/README.md) | [Recover libraries and shared albums from a local backup](restore/RUNBOOK.md) |
 | [Utilities](utilities/README.md) | [Test credentials](utilities/README.md#test-immich-credentials) or [create an album](utilities/README.md#create-an-album-and-add-existing-photos) |
 
@@ -26,7 +26,7 @@ support `--help`.
 
 ```bash
 ./migration/immich-takeout --help
-./backup/immich-snapshot --help
+./backup/immich-backup --help
 ./restore/immich-restore --help
 ./utilities/immich-ping --help
 ```
@@ -87,6 +87,6 @@ GitHub Actions runs the standard checks on Python 3.11–3.14 using synthetic da
 and no Immich credentials. Mutation testing runs locally through `make check`
 only.
 
-Run `make test-e2e` separately for the [live Docker recovery tests](tests/e2e/README.md).
+Run `make test-e2e` separately for the [live Docker backup and recovery tests](tests/e2e/README.md).
 They create their own local accounts and synthetic media. Run
 `make test-e2e-transfer` separately to exercise interrupted large video uploads.

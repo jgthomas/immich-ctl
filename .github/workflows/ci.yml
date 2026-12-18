@@ -63,6 +63,7 @@ jobs:
           uv run --locked immich-extract-manual --help
           uv run --locked immich-repair-filetypes --help
           uv run --locked immich-album --help
+          uv run --locked immich-backup --help
           uv run --locked immich-snapshot --help
           uv run --locked immich-restore --help
           uv run --locked immich-restore-shared --help
