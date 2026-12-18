@@ -499,3 +499,121 @@ if os.environ.get("FAIL") == label:
             self.read.reset_mock()
             self.assertIn("GiB", self.invoke("--account", "first", expected=1))
             self.read.assert_not_called()
+
+    def test_private_log_appends_and_records_individual_export_errors(self):
+        log = self.base / "backup.log"
+        args = ("--log-file", str(log))
+        self.invoke(*args, "--dry-run")
+        before = log.read_text()
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertIn("Starting dry run", before)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.stub(
+            "immich-archiver",
+            """#!/bin/sh
+test "$3" = "--verbose" || exit 2
+echo 'downloaded success.jpg'
+echo 'skipped (already present) old.jpg'
+echo 'refreshed sidecar updated.jpg'
+if [ "$IMMICH_API_KEY" = "private-first" ]; then
+    echo "FAILED image with spaces.jpg: HTTP 503 ($IMMICH_API_KEY)" >&2
+    echo 'Downloaded: 1, skipped: 1, failed: 1'
+    exit 1
+fi
+echo 'Downloaded: 1, skipped: 1, failed: 0'
+""",
+        )
+        output = self.invoke(*args, expected=1)
+        content = log.read_text()
+        self.assertTrue(content.startswith(before))
+        self.assertNotIn("private-", content)
+        for text in (content, output):
+            self.assertIn("ERROR first: FAILED image with spaces.jpg: HTTP 503 ([REDACTED])", text)
+            self.assertIn("ERROR first: immich-archiver exited with status 1", text)
+            self.assertIn("INFO second: Downloaded: 1, skipped: 1, failed: 0", text)
+            self.assertIn("ERROR backup: 1/2 accounts succeeded.", text)
+            for name in ("success.jpg", "old.jpg", "updated.jpg"):
+                self.assertNotIn(name, text)
+        for line in content.splitlines():
+            self.assertRegex(
+                line, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (INFO|ERROR) (backup|first|second): "
+            )
+
+    def test_progress_is_periodic_and_includes_all_actions(self):
+        report = backup.Report()
+        report.file = io.StringIO()
+        report.account = "first"
+        lines = [
+            "downloaded a",
+            "skipped (already present) b",
+            "refreshed sidecar c",
+            "FAILED d: timeout",
+            "downloaded e",
+            "downloaded f",
+        ]
+        with (
+            patch.object(backup, "monotonic", side_effect=[0, 10, 30, 59, 60, 119, 120]),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            backup.archiver_output(lines, report, False)
+        text = report.file.getvalue()
+        self.assertEqual(text.count("Progress"), 2)
+        self.assertIn("Progress 1 downloaded, 1 skipped, 1 refreshed, 1 failed", text)
+        self.assertIn("Progress 3 downloaded, 1 skipped, 1 refreshed, 1 failed", text)
+
+    def test_reject_unsafe_log_paths_before_contacting_source(self):
+        public = self.base / "public.log"
+        public.write_text("unchanged")
+        public.chmod(0o644)
+        private = self.base / "private.log"
+        private.touch(mode=0o600)
+        link = self.base / "link"
+        link.symlink_to(private)
+        for path in (public, link, self.root / "log", self.config, self.base / "second.ini"):
+            with self.subTest(path=path):
+                self.invoke("--account", "first", "--log-file", str(path), expected=1)
+        self.assertEqual(public.read_text(), "unchanged")
+        self.assertEqual(private.read_text(), "")
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.read.assert_not_called()
+
+    def test_log_records_storage_failure_interruption_and_verification(self):
+        log = self.base / "backup.log"
+        args = ("--account", "first", "--log-file", str(log))
+        with patch.object(backup, "archive", side_effect=KeyboardInterrupt):
+            self.invoke(*args, expected=130)
+        self.invoke(*args, "--verify")
+        self.stub("findmnt", "#!/bin/sh\nexit 1\n")
+        self.invoke(*args, expected=1)
+        text = log.read_text()
+        self.assertIn("ERROR first: Interrupted", text)
+        self.assertIn("INFO first: Snapshot saved", text)
+        self.assertIn("INFO first: starting offline verification", text)
+        self.assertIn("INFO first: 0 originals verified", text)
+        self.assertIn("ERROR backup: Backup stopped: Expected filesystem", text)
+
+    def test_persistent_log_failure_and_close_only_failure_release_lock(self):
+        class BrokenLog(io.StringIO):
+            def __init__(self, fail_flush):
+                super().__init__()
+                self.fail_flush = fail_flush
+
+            def flush(self):
+                if self.fail_flush and "taking snapshot" in self.getvalue():
+                    raise OSError("log volume full")
+
+            def close(self):
+                super().close()
+                raise OSError("log volume full")
+
+        for fail_flush in (True, False):
+            stream = BrokenLog(fail_flush)
+            with (
+                self.subTest(fail_flush=fail_flush),
+                patch.object(backup, "open_log", return_value=stream),
+            ):
+                output = self.invoke("--account", "first", "--log-file", "test.log", expected=1)
+                self.assertIn("log volume full", output)
+                self.assertTrue(stream.closed)
+                self.invoke("--account", "first", "--dry-run")

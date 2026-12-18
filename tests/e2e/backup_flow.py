@@ -80,9 +80,18 @@ class Backup(unittest.TestCase):
             keep, removed = self.upload(first, 1), self.upload(first, 2)
             other = self.upload(second, 3)
             album = first.api("albums", dict(albumName="Trip", assetIds=[keep]))
-            self.backup("--dry-run")
+            log = work / "backup.log"
+            self.backup("--dry-run", "--log-file", log)
             self.assertEqual(list(self.root.iterdir()), [])
-            self.backup("--verify")
+            self.backup("--verify", "--log-file", log)
+            messages = log.read_text()
+            for account in (first, second):
+                if account.key in messages:
+                    self.fail("API key in backup log")
+            self.assertIn("first: Would download: 2", messages)
+            self.assertIn("second: Downloaded: 1", messages)
+            self.assertIn("first: 2 originals verified", messages)
+            self.assertNotIn("test-1.png", messages)
             initial = self.status("first")["last_success"]
             paths = self.inventory("first")
             self.assertEqual(set(paths), {keep, removed})

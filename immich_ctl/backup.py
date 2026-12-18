@@ -7,14 +7,18 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from time import monotonic
+from typing import Any, TextIO
 from uuid import UUID
 
 from immich_ctl import restore, snapshot
@@ -44,7 +48,7 @@ def component(value: str) -> str:
     return value
 
 
-def read_settings(path: Path, selected: str | None) -> Backup:
+def read_settings(path: Path, selected: str | None, log_file: Path | None = None) -> Backup:
     with path.open("rb") as stream:
         data = tomllib.load(stream)
     settings = data["backup"]
@@ -62,6 +66,15 @@ def read_settings(path: Path, selected: str | None) -> Backup:
         if any(a.directory == directory or a.owner == owner for a in accounts):
             raise ValueError("Each account needs a distinct directory and user ID.")
         accounts.append(Account(component(name), config, directory, owner))
+    if log_file is not None:
+        target = log_file.resolve()
+        if target.is_relative_to(root) or target in {
+            path.resolve(),
+            *(a.config.resolve() for a in accounts),
+        }:
+            raise ValueError(
+                "Keep the log outside the backup and separate from configuration files."
+            )
     if selected is not None:
         accounts = [a for a in accounts if a.name == selected]
     if not accounts:
@@ -121,7 +134,6 @@ def check_coverage(account: Account, wanted: set[str]) -> None:
             f"or matching sidecars (example asset {min(missing)}). "
             "Check exporter pagination and asset visibility."
         )
-    print(f"{account.name}: {len(wanted)} active owned originals accounted for.")
 
 
 def read_status(account: Account) -> dict[str, Any]:
@@ -164,8 +176,74 @@ def now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def source(account: Account) -> Client:
+def open_log(path: Path) -> TextIO:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise ValueError("Use a private regular log file owned by you with mode 0600.")
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class Report:
+    def __init__(self) -> None:
+        self.file: TextIO | None = None
+        self.keys: set[str] = set()
+        self.account = "backup"
+
+    def write(self, message: str, *, error: bool = False) -> None:
+        for key in self.keys:
+            message = message.replace(key, "[REDACTED]")
+        if self.file is not None:
+            level = "ERROR" if error else "INFO"
+            message = " ".join(message.splitlines())
+            message = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ} {level} {self.account}: {message}"
+            print(message, file=self.file, flush=True)
+        elif self.account != "backup":
+            message = f"{self.account}: {message}"
+        print(message, file=sys.stderr if error else sys.stdout, flush=True)
+
+
+def archiver_output(lines: Iterable[str], report: Report, dry_run: bool) -> None:
+    # v0.1.10 verbose messages. Never use parsed counts to decide success.
+    counts = {"downloaded": 0, "skipped": 0, "refreshed": 0, "failed": 0}
+    last = monotonic()
+    for raw in lines:
+        line = raw.rstrip()
+        if not line:
+            continue
+        if line.startswith(("downloaded ", "would download ")):
+            counts["downloaded"] += 1
+        elif line.startswith("skipped (already present) "):
+            counts["skipped"] += 1
+        elif line.startswith(("refreshed sidecar ", "would refresh sidecar ")):
+            counts["refreshed"] += 1
+        elif line.startswith("FAILED "):
+            counts["failed"] += 1
+            report.write(line, error=True)
+        else:
+            # Include the exporter's final totals and unexpected diagnostics.
+            report.write(line, error=not line.startswith(("Downloaded:", "Would download:")))
+            continue
+        current = monotonic()
+        if current - last >= 60:
+            prefix = "Preview" if dry_run else "Progress"
+            report.write(prefix + " " + ", ".join(f"{n} {label}" for label, n in counts.items()))
+            last = current
+
+
+def source(account: Account, report: Report) -> Client:
     server, key = load_config(account.config)
+    report.keys.add(key)
     client = Client(server, key, 30)
     user = client.read("/users/me")
     if not isinstance(user, dict) or user.get("id") != account.owner:
@@ -203,7 +281,9 @@ def archive(account: Account, client: Client, args: argparse.Namespace, lock: in
         command.append("--refresh-sidecars")
     # Only the archiver child receives credentials. Keep the lock if its parent exits.
     env = dict(os.environ, IMMICH_URL=client.server, IMMICH_API_KEY=client.key)
-    print(f"{account.name}: running immich-archiver", flush=True)
+    if args.log_file:
+        command.append("--verbose")
+    args.report.write("running immich-archiver")
     with subprocess.Popen(
         command,
         env=env,
@@ -214,20 +294,23 @@ def archive(account: Account, client: Client, args: argparse.Namespace, lock: in
         errors="replace",
     ) as child:
         assert child.stdout is not None
-        for line in child.stdout:
-            # The archiver emits a carriage-return progress line per asset.
-            if line.startswith("downloaded ") and not sys.stdout.isatty():
-                continue
-            print(
-                line.rstrip().replace(client.key, "[REDACTED]"),
-                end="\r" if line.startswith("downloaded ") else "\n",
-                flush=True,
-            )
+        if args.log_file:
+            archiver_output(child.stdout, args.report, args.dry_run)
+        else:
+            for line in child.stdout:
+                # The archiver emits a carriage-return progress line per asset.
+                if line.startswith("downloaded ") and not sys.stdout.isatty():
+                    continue
+                print(
+                    line.rstrip().replace(client.key, "[REDACTED]"),
+                    end="\r" if line.startswith("downloaded ") else "\n",
+                    flush=True,
+                )
     if child.returncode:
         raise ValidationError(f"immich-archiver exited with status {child.returncode}.")
 
 
-def verify(account: Account, status: dict[str, Any]) -> None:
+def verify(account: Account, status: dict[str, Any]) -> str:
     success = status.get("last_success")
     if not isinstance(success, dict):
         raise ValueError("No successful backup recorded.")
@@ -246,13 +329,12 @@ def verify(account: Account, status: dict[str, Any]) -> None:
         raise ValueError("Saved snapshot contents have changed.")
     if plan.problems:
         raise ValueError(f"{len(plan.problems)} restore problems. First: {plan.problems[0]}")
-    print(
-        f"{account.name}: {len(plan.uploads)} originals verified, {len(plan.deferred)} deferred relationships."
-    )
     status["last_verified"] = {"snapshot": relative, "completed_at": now()}
+    return f"{len(plan.uploads)} originals verified, {len(plan.deferred)} deferred relationships."
 
 
 def run(job: Backup, args: argparse.Namespace, lock: int) -> int:
+    report: Report = args.report
     statuses = {a: read_status(a) for a in job.accounts}
     pending: dict[Account, tuple[Client, str, set[str]]] = {}
     failed: set[Account] = set()
@@ -260,17 +342,19 @@ def run(job: Backup, args: argparse.Namespace, lock: int) -> int:
         if not shutil.which("immich-archiver"):
             raise ValueError("immich-archiver is missing from PATH.")
         for account, status in statuses.items():
+            report.account = account.name
             check_storage(job)
             status["last_attempt"] = {"started_at": now(), "status": "snapshot"}
             try:
-                client = source(account)
+                client = source(account, report)
                 relative = ""
                 wanted: set[str] = set()
                 if not args.dry_run:
                     account.directory.mkdir(mode=0o700, exist_ok=True)
                     save_status(account, status)
-                    print(f"{account.name}: taking snapshot", flush=True)
+                    report.write("taking snapshot")
                     relative, wanted = take_snapshot(account, client)
+                    report.write(f"Snapshot saved to {relative} ({len(wanted)} active originals)")
                     with (account.directory / relative).open("rb") as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     status["last_attempt"].update(
@@ -280,12 +364,13 @@ def run(job: Backup, args: argparse.Namespace, lock: int) -> int:
                 pending[account] = client, relative, wanted
             except (ConfigError, ValidationError, ValueError) as error:
                 failed.add(account)
-                print(f"{account.name}: {error}", file=sys.stderr)
+                report.write(str(error), error=True)
                 if not args.dry_run and (account.directory / "backup-status.json").exists():
                     status["last_attempt"].update(status="snapshot_failed", finished_at=now())
                     save_status(account, status)
 
     for account, (client, relative, wanted) in pending.items():
+        report.account = account.name
         check_storage(job)
         status = statuses[account]
         if not args.dry_run:
@@ -294,34 +379,39 @@ def run(job: Backup, args: argparse.Namespace, lock: int) -> int:
         try:
             archive(account, client, args, lock)
             if not args.dry_run:
+                report.write("checking archive coverage")
                 check_coverage(account, wanted)
+                report.write(f"{len(wanted)} active owned originals accounted for.")
         except ValidationError as error:
             failed.add(account)
-            print(f"{account.name}: {error}", file=sys.stderr)
+            report.write(str(error), error=True)
         if not args.dry_run:
             check_storage(job, space=False)
             result = "archive_failed" if account in failed else "success"
             status["last_attempt"].update(status=result, finished_at=now())
             if account not in failed:
-                print(f"{account.name}: archived against {relative}")
                 status["last_success"] = {
                     "snapshot": relative,
                     "sha256": status["last_attempt"]["sha256"],
                     "completed_at": now(),
                 }
             save_status(account, status)
+            if account not in failed:
+                report.write(f"archived against {relative}")
 
     if args.verify or args.verify_only:
         for account, status in statuses.items():
             if account in failed:
                 continue
+            report.account = account.name
             check_storage(job, space=False)
+            report.write("starting offline verification")
             try:
-                verify(account, status)
+                summary = verify(account, status)
                 result = "success"
             except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
                 failed.add(account)
-                print(f"{account.name}: verification failed: {error}", file=sys.stderr)
+                report.write(f"verification failed: {error}", error=True)
                 result = "failed"
             if (
                 isinstance(status.get("last_success"), dict)
@@ -333,7 +423,12 @@ def run(job: Backup, args: argparse.Namespace, lock: int) -> int:
                     "snapshot": status["last_success"]["snapshot"],
                 }
                 save_status(account, status)
-    print(f"{len(statuses) - len(failed)}/{len(statuses)} accounts succeeded.")
+            if result == "success":
+                report.write(summary)
+    report.account = "backup"
+    report.write(
+        f"{len(statuses) - len(failed)}/{len(statuses)} accounts succeeded.", error=bool(failed)
+    )
     return int(bool(failed))
 
 
@@ -345,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument(
         "--dry-run",
         action="store_true",
-        help="Check identities and preview downloads without writing",
+        help="Check identities and preview downloads without writing backup data",
     )
     modes.add_argument(
         "--verify", action="store_true", help="Verify successful archives after download"
@@ -358,23 +453,52 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rewrite existing JSON sidecars during archiving",
     )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        metavar="FILE",
+        help="Append timestamped summaries and individual failures to a private log",
+    )
     args = parser.parse_args(argv)
     if args.refresh_sidecars and args.verify_only:
         parser.error("--refresh-sidecars requires an archive run")
+    report = Report()
+    args.report = report
     try:
-        job = read_settings(args.config.expanduser(), args.account)
+        with ExitStack() as stack:
+            return execute(args, report, stack)
+    except OSError as error:
+        # The log may fail again when ExitStack closes its buffered stream.
+        report.file = None
+        report.write(f"Backup stopped: {error}", error=True)
+        return 1
+
+
+def execute(args: argparse.Namespace, report: Report, stack: ExitStack) -> int:
+    try:
+        path = args.log_file.expanduser() if args.log_file else None
+        job = read_settings(args.config.expanduser(), args.account, path)
+        if path:
+            report.file = stack.enter_context(open_log(path))
+            mode = (
+                "offline verification"
+                if args.verify_only
+                else "dry run"
+                if args.dry_run
+                else "backup"
+            )
+            report.write(f"Starting {mode} for {len(job.accounts)} account(s)")
         check_storage(job, space=not args.verify_only)
         lock = os.open(job.root, os.O_DIRECTORY | os.O_RDONLY)
+        stack.callback(os.close, lock)
         try:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("Another backup or verification is running.") from None
-            return run(job, args, lock)
-        finally:
-            os.close(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another backup or verification is running.") from None
+        return run(job, args, lock)
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
-        print(f"Backup stopped: {error}", file=sys.stderr)
+        report.write(f"Backup stopped: {error}", error=True)
         return 1
     except KeyboardInterrupt:
+        report.write("Interrupted", error=True)
         return 130

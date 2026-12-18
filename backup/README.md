@@ -55,6 +55,38 @@ runs leave existing matching pairs alone. Neither mode prunes old media,
 sidecars or snapshots. Each account exports its own originals. Shared album
 membership comes from the snapshots.
 
+## Logging a manual run
+
+Use `--log-file` to append a private execution log. Create the parent
+directory first. For example, to monitor the initial download, run
+
+```bash
+mkdir -p "$HOME/logs"
+./backup/immich-backup --config "$HOME/.config/immich-ctl/backup.toml" \
+  --log-file "$HOME/logs/immich-backup.log"
+```
+
+Follow the log in another terminal with
+`tail -f "$HOME/logs/immich-backup.log"`. The command creates a new log
+with mode `0600`. An existing log must have the same permissions, belong to
+you and be a regular file with no other links. Keep logs outside the backup
+root and separate from the TOML and INI files.
+
+With logging enabled, the terminal and log show UTC timestamps, account
+labels, stage messages, individual download failures and final totals.
+The coordinator requests verbose archiver output and summarises successful
+activity about once a minute as files complete. A stalled request or large
+video can delay the next update. Progress counts describe archiver operations,
+which can include multiple encounters with a Live Photo component.
+An error can include the filename and server response. Treat logs as
+private even though the coordinator redacts the API keys it loads.
+
+Use the same option with `--dry-run`, `--verify` or `--verify-only`.
+A logged dry run writes the requested log but leaves the backup unchanged.
+Detailed restore verification progress stays on the terminal. Without
+`--log-file` the command keeps its usual archiver counters and writes no
+execution log.
+
 ## Reading the result
 
 All selected snapshots are collected before sequential archiver runs.
