@@ -6,7 +6,7 @@ rebuild libraries from local backups.
 | Workflow | Where to start |
 | --- | --- |
 | [Migration](migration/README.md) | [Import a Google Takeout export one year at a time](migration/RUNBOOK.md) |
-| [Backup](backup/README.md) | [Back up accounts and verify originals](backup/README.md#back-up-accounts) |
+| [Backup](backup/README.md) | [Back up accounts and verify originals](backup/RUNBOOK.md) |
 | [Restore](restore/README.md) | [Recover libraries and shared albums from a local backup](restore/RUNBOOK.md) |
 | [Utilities](utilities/README.md) | [Test credentials](utilities/README.md#test-immich-credentials) or [create an album](utilities/README.md#create-an-album-and-add-existing-photos) |
 

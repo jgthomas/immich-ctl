@@ -1,6 +1,7 @@
 # Backup and snapshots
 
-Use `immich-backup` to coordinate snapshots and incremental downloads.
+Follow the [backup runbook](RUNBOOK.md) for initial setup, routine downloads
+and verification. This reference covers individual options and status fields.
 Use [immich-snapshot](#snapshot-assets-and-album-memberships) on its own
 for an inventory without media. For recovery, follow the
 [restore runbook](../restore/RUNBOOK.md).
@@ -61,13 +62,13 @@ Use `--log-file` to append a private execution log. Create the parent
 directory first. For example, to monitor the initial download, run
 
 ```bash
-mkdir -p "$HOME/logs"
+mkdir -p "$HOME/.local/state/immich-ctl/logs"
 ./backup/immich-backup --config "$HOME/.config/immich-ctl/backup.toml" \
-  --log-file "$HOME/logs/immich-backup.log"
+  --log-file "$HOME/.local/state/immich-ctl/logs/backup.log"
 ```
 
 Follow the log in another terminal with
-`tail -f "$HOME/logs/immich-backup.log"`. The command creates a new log
+`tail -f "$HOME/.local/state/immich-ctl/logs/backup.log"`. The command creates a new log
 with mode `0600`. An existing log must have the same permissions, belong to
 you and be a regular file with no other links. Keep logs outside the backup
 root and separate from the TOML and INI files.
