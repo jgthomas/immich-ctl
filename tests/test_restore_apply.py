@@ -12,40 +12,15 @@ from email.parser import BytesParser
 from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count as ticks
-from itertools import islice
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from immich_ctl.asset_upload import AssetUploadClient
 from immich_ctl.restore import main
-from immich_ctl.restore_apply import RestoreClient, Upload, completion_digest
+from immich_ctl.restore_apply import completion_digest
 from immich_ctl.restore_shared import read_account
 from tests.restore_faults import full_at
-
-
-class UploadStreamTest(unittest.TestCase):
-    def test_upload_stream_ends_after_complete_multipart_body(self):
-        content = b"a" * (1024 * 1024) + b"last bytes"
-        client = RestoreClient("https://destination.example/api", "dummy", 120)
-        destination = str(uuid4())
-
-        def inspect(request, timeout):
-            # Bound consumption so a broken EOF sentinel cannot hang this test.
-            parts = list(islice(request.data, 10))
-            self.assertLess(len(parts), 10)
-            body = b"".join(parts)
-            self.assertEqual(len(body), int(request.get_header("Content-length")))
-            boundary = request.get_header("Content-type").split("boundary=")[1].encode()
-            self.assertTrue(body.endswith(content + b"\r\n--" + boundary + b"--\r\n"))
-            response = io.BytesIO(json.dumps({"id": destination}).encode())
-            response.status = 201
-            return response
-
-        with tempfile.TemporaryDirectory() as folder, patch.object(client.opener, "open", inspect):
-            path = Path(folder) / "video.mov"
-            path.write_bytes(content)
-            upload = Upload(path, hashlib.sha1(content).hexdigest(), {"filename": path.name})
-            self.assertEqual(client.upload(upload, None), destination)
 
 
 class RestoreApplyTest(unittest.TestCase):
@@ -389,7 +364,7 @@ class RestoreApplyTest(unittest.TestCase):
     def test_original_changed_or_removed_after_preview(self):
         self.add_asset("photo.jpg")
         path = self.archive / "photo.jpg"
-        upload = RestoreClient.upload
+        upload = AssetUploadClient.upload
         for remove in (False, True):
 
             def change(client, original, motion, remove=remove):
@@ -400,7 +375,7 @@ class RestoreApplyTest(unittest.TestCase):
                 return upload(client, original, motion)
 
             path.write_bytes(b"photo.jpg")
-            with patch.object(RestoreClient, "upload", change):
+            with patch.object(AssetUploadClient, "upload", change):
                 code, _, error = self.apply()
             self.assertEqual(code, 1)
             self.assertIn("photo.jpg" if remove else "Original changed after preview", error)
@@ -748,7 +723,7 @@ class RestoreApplyTest(unittest.TestCase):
         self.assertEqual(len(self.albums), 2)
 
     def test_apply_sets_a_bounded_client_timeout(self):
-        with patch("immich_ctl.restore_apply.RestoreClient", wraps=RestoreClient) as client:
+        with patch("immich_ctl.restore_apply.AssetUploadClient", wraps=AssetUploadClient) as client:
             self.assertEqual(self.apply()[0], 0)
         self.assertGreater(client.call_args.args[2], 0)
         self.assertLessEqual(client.call_args.args[2], 120)

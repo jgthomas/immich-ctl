@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from immich_ctl.album import asset_id
+from immich_ctl.asset_upload import Upload
 from immich_ctl.config import ConfigError
 from immich_ctl.folder_validate import ValidationError
-from immich_ctl.restore_apply import Upload, apply_restore, upload_from_backup
+from immich_ctl.restore_apply import apply_restore, upload_from_backup
 from immich_ctl.restore_progress import Progress
 from immich_ctl.restore_relationships import active_album, album_cover, plan_stacks
 

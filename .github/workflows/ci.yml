@@ -54,6 +54,7 @@ jobs:
       - name: Check installed commands
         run: |
           uv run --locked immich-ping --help
+          uv run --locked immich-upload --help
           uv run --locked immich-describe-takeout --help
           uv run --locked immich-takeout --help
           uv run --locked immich-upload-folder --help

@@ -10,11 +10,12 @@ sys.path.insert(0, str(ROOT))
 
 def interrupt(point, existing, args):
     from immich_ctl import restore_apply as apply
+    from immich_ctl.asset_upload import AssetUploadClient
     from immich_ctl.restore import main
 
     original_record = apply.record
-    original_upload = apply.RestoreClient.upload
-    original_request = apply.RestoreClient.request
+    original_upload = AssetUploadClient.upload
+    original_request = AssetUploadClient.request
     original_digest = apply.completion_digest
     recorded = 0
 
@@ -57,8 +58,8 @@ def interrupt(point, existing, args):
         return original_digest(*args, **kwargs)
 
     apply.record = record
-    apply.RestoreClient.upload = upload
-    apply.RestoreClient.request = request
+    AssetUploadClient.upload = upload
+    AssetUploadClient.request = request
     apply.completion_digest = digest
     return main(args)
 

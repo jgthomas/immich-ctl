@@ -1,41 +1,25 @@
 """Apply a verified restore plan and persist the destination identities."""
 
-import base64
 import fcntl
 import hashlib
 import json
 import os
-import secrets
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
-from http.client import HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError
-from urllib.request import Request
 
-from immich_ctl.album import AlbumClient, asset_id, owned_album
+from immich_ctl.album import asset_id, owned_album
+from immich_ctl.asset_upload import AssetUploadClient, Upload
 from immich_ctl.config import load_config
-from immich_ctl.folder_validate import RESPONSE_LIMIT, ValidationError, timestamp
+from immich_ctl.folder_validate import ValidationError, timestamp
 from immich_ctl.restore_progress import Progress
 from immich_ctl.restore_relationships import ensure_cover, restore_stacks
 from immich_ctl.snapshot import search_assets
 
 if TYPE_CHECKING:
     from immich_ctl.restore import RestorePlan
-
-
-@dataclass(frozen=True)
-class Upload:
-    path: Path
-    checksum: str
-    fields: dict[str, str]
-
-    @property
-    def encoded_checksum(self) -> str:
-        return base64.b64encode(bytes.fromhex(self.checksum)).decode()
 
 
 def upload_from_backup(
@@ -81,79 +65,6 @@ def upload_from_backup(
             raise ValueError(f"Invalid snapshot favourite flag for {identity}.")
         fields["isFavorite"] = "true" if favorite else "false"
     return Upload(path, checksum, fields)
-
-
-class RestoreClient(AlbumClient):
-    def upload(self, original: Upload, motion: str | None) -> str:
-        boundary = secrets.token_hex(24)
-        fields = dict(original.fields)
-        if motion is not None:
-            fields["livePhotoVideoId"] = motion
-        prefix = "".join(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
-            for name, value in fields.items()
-        ).encode()
-        filename = original.path.name.replace("%", "%25")
-        for char, escape in (('"', "%22"), ("\r", "%0D"), ("\n", "%0A"), ("\\", "%5C")):
-            filename = filename.replace(char, escape)
-        prefix += (
-            f'--{boundary}\r\nContent-Disposition: form-data; name="assetData"; filename="{filename}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
-        suffix = f"\r\n--{boundary}--\r\n".encode()
-        with original.path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha1").hexdigest() != original.checksum:
-                raise ValidationError("Original changed after preview.")
-            stream.seek(0)
-
-            def body() -> Iterator[bytes]:
-                yield prefix
-                yield from iter(lambda: stream.read(1024 * 1024), b"")
-                yield suffix
-
-            request = Request(
-                self.server + "/assets",
-                data=body(),
-                headers={
-                    "x-api-key": self.key,
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    "Content-Length": str(
-                        len(prefix) + os.fstat(stream.fileno()).st_size + len(suffix)
-                    ),
-                },
-            )
-            try:
-                with self.opener.open(request, timeout=self.timeout) as response:
-                    if response.status not in (200, 201):
-                        raise ValidationError("Unexpected upload response status.")
-                    payload = response.read(RESPONSE_LIMIT + 1)
-            except HTTPError as error:
-                error.close()
-                if error.code in (401, 403):
-                    raise ValidationError(
-                        f"Upload denied (HTTP {error.code}). Check destination credentials and permissions."
-                    ) from None
-                if error.code == 429:
-                    raise ValidationError(
-                        "Upload rate limited (HTTP 429). Wait before resuming."
-                    ) from None
-                if 500 <= error.code < 600:
-                    raise ValidationError(
-                        f"Upload returned HTTP {error.code}. Outcome unknown. Resume to check the destination."
-                    ) from None
-                raise ValidationError(f"Upload returned HTTP {error.code}.") from None
-            except (OSError, HTTPException):
-                raise ValidationError(
-                    "Upload outcome unknown. Resume to check the destination."
-                ) from None
-        if len(payload) > RESPONSE_LIMIT:
-            raise ValidationError("Upload response too large. Resume to check the destination.")
-        try:
-            return asset_id(json.loads(payload)["id"])
-        except (ValueError, KeyError, TypeError):
-            raise ValidationError(
-                "Invalid upload response. Resume to check the destination."
-            ) from None
 
 
 def check_integrity(db: sqlite3.Connection) -> None:
@@ -230,7 +141,7 @@ def mapped_ids(db: sqlite3.Connection, kind: str) -> dict[str, str | None]:
 def restore_originals(
     plan: "RestorePlan",
     uploads: dict[str, Upload],
-    client: RestoreClient,
+    client: AssetUploadClient,
     owner: str,
     db: sqlite3.Connection,
     quiet: bool,
@@ -289,7 +200,7 @@ def restore_originals(
 
 
 def verify_album(
-    client: RestoreClient,
+    client: AssetUploadClient,
     owner: str,
     destination: str,
     name: str,
@@ -333,7 +244,7 @@ def check_album_recovery(
 
 def restore_albums(
     plan: "RestorePlan",
-    client: RestoreClient,
+    client: AssetUploadClient,
     owner: str,
     db: sqlite3.Connection,
     mapping: dict[str, str],
@@ -459,7 +370,7 @@ def apply_restore(
 ) -> None:
     uploads = plan.uploads
     server, key = load_config(config)
-    client = RestoreClient(server, key, 120)
+    client = AssetUploadClient(server, key, 120)
     try:
         owner = asset_id(client.read("/users/me")["id"])
         if owner == plan.account_id:
